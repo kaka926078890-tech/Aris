@@ -30,6 +30,13 @@ import { logger } from '../logger.js';
 import { buildToolPolicyMessage } from './toolPolicy.js';
 import { sanitizeAssistantOutput } from './outputSanitizer.js';
 import {
+  COMPACTION_LLM_SYSTEM,
+  COMPACTION_REPAIR_SYSTEM,
+  parseCompactionPayload,
+  serializeCompactionPayload,
+  stripJsonFences,
+} from './compactionSchema.js';
+import {
   applyRuntimeConsequences,
   buildRuntimePolicyMessage,
   executeRuntimePolicy,
@@ -876,6 +883,20 @@ export class ChatService {
     );
   }
 
+  private async repairCompactionRaw(bad: string, model?: string): Promise<string> {
+    const res = await this.llmClient.chat(
+      [
+        { role: 'system', content: COMPACTION_REPAIR_SYSTEM },
+        {
+          role: 'user',
+          content: `以下文本应被修复为合法 JSON（键：timeline, causal_chain, core_issue）。只输出 JSON。\n\n---\n${bad.slice(0, 16000)}\n---`,
+        },
+      ],
+      model,
+    );
+    return stripJsonFences(res.content.trim());
+  }
+
   private async summarizeForCompaction(
     prevSummary: string | null,
     headMessages: Message[],
@@ -883,22 +904,47 @@ export class ChatService {
     appendix?: string | null,
   ): Promise<string> {
     const lines = headMessages.map((m) => `[${m.role}] ${m.content}`).join('\n');
-    const tailAppend = appendix?.trim() ? appendix : '';
-    const user = prevSummary
-      ? `此前摘要（已压缩）：\n${prevSummary}\n\n请将以下新消息并入同一摘要：\n${lines}${tailAppend}\n\n输出：合并后的中文摘要，约 300–800 字，只输出摘要正文。`
-      : `请将以下对话压缩为摘要，保留主题、关键事实、用户立场与未决问题，约 300–800 字，只输出摘要正文：\n${lines}${tailAppend}`;
+    const tailAppend = appendix?.trim() ? `\n\n${appendix.trim()}` : '';
+
+    const prevTrim = prevSummary?.trim() ?? '';
+    const prevParsed = prevTrim ? parseCompactionPayload(prevTrim) : null;
+    const prevBlock = prevTrim
+      ? prevParsed
+        ? `此前结构化前情提要（JSON）。请把下列新对话并入，输出**更新后的完整 JSON**（同 schema；可改写以更短，但不要丢掉关键节点）。\n此前 JSON：\n${serializeCompactionPayload(prevParsed)}`
+        : `此前前情提要（旧版散文）。请吸收其信息并**改写成**新的结构化 JSON（不要原样拼接散文）。\n${prevTrim}`
+      : '';
+
+    const user = [
+      prevBlock,
+      `将下列对话片段压缩为前情提要（仅输出 JSON 对象）：\n${lines}${tailAppend}`,
+      '再次强调：只输出 JSON，键为 timeline、causal_chain、core_issue。',
+    ]
+      .filter(Boolean)
+      .join('\n\n');
+
     const res = await this.llmClient.chat(
       [
-        {
-          role: 'system',
-          content:
-            '你是对话摘要压缩器，只输出摘要正文，不要寒暄、不要列表套话。',
-        },
+        { role: 'system', content: COMPACTION_LLM_SYSTEM },
         { role: 'user', content: user },
       ],
       model,
     );
-    return res.content.trim();
+    let raw = stripJsonFences(res.content.trim());
+    let parsed = parseCompactionPayload(raw);
+    if (!parsed) {
+      logger.warn(
+        { preview: raw.slice(0, 240) },
+        'compaction JSON 首次解析失败，尝试修复轮',
+      );
+      raw = await this.repairCompactionRaw(raw, model);
+      parsed = parseCompactionPayload(raw);
+    }
+    if (parsed) return serializeCompactionPayload(parsed);
+    logger.warn(
+      { preview: raw.slice(0, 320) },
+      'compaction JSON 仍无法解析，回退保存原始正文（进窗将按散文处理）',
+    );
+    return raw.trim();
   }
 
   private async retrieveRelevantMemories(
@@ -1292,7 +1338,8 @@ export class ChatService {
         `[用户档案] name=${identity.name || '未知'}; notes=${identity.notes || '无'}${stale}`,
       );
     }
-    const prefs = this.recordRepo.list_preferences_for_prompt(5);
+    const prefCandidates: string[] = [];
+    const prefs = this.recordRepo.list_preferences_for_prompt(24);
     for (const p of prefs) {
       const tag =
         p.memory_kind === 'project_context' ?
@@ -1304,12 +1351,16 @@ export class ChatService {
         const key = normalizeForDedup(`${p.topic} ${p.summary}`);
         if (key && [...ignored].some((t) => t && key.includes(t))) continue;
       }
-      lines.push(`${tag} ${p.topic}: ${p.summary}`);
+      prefCandidates.push(`${tag} ${p.topic}: ${p.summary}`);
     }
-    const corrections = this.recordRepo.list_corrections(3);
+    lines.push(...dedupeRecordLines(prefCandidates, 8));
+
+    const corrCandidates: string[] = [];
+    const corrections = this.recordRepo.list_corrections(12);
     for (const c of corrections) {
-      lines.push(`[用户纠错] ${c.previous} -> ${c.correction}`);
+      corrCandidates.push(`[用户纠错] ${c.previous} -> ${c.correction}`);
     }
+    lines.push(...dedupeRecordLines(corrCandidates, 5));
     return lines;
   }
 
@@ -1419,6 +1470,21 @@ function normalizeForDedup(text: string): string {
     .replace(/[，。！？、,.!?;；:：\-—]/g, '')
     .trim()
     .toLowerCase();
+}
+
+/** 进窗 record 行：按归一化全文去重，保留时间序（已按 DB DESC 遍历则保留较新一条） */
+function dedupeRecordLines(candidates: string[], maxOut: number): string[] {
+  const seen = new Set<string>();
+  const out: string[] = [];
+  for (const line of candidates) {
+    if (out.length >= maxOut) break;
+    const k = normalizeForDedup(line);
+    if (!k) continue;
+    if (seen.has(k)) continue;
+    seen.add(k);
+    out.push(line);
+  }
+  return out;
 }
 
 function safeJsonParse(raw: string): Record<string, unknown> {

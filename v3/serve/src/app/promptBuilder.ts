@@ -5,6 +5,7 @@ import type {
   PromptPolicyConfig,
 } from '../types.js';
 import { estimateTokens } from './promptPolicy.js';
+import { formatCompactionForPrompt } from './compactionSchema.js';
 
 interface PromptMemoryContext {
   record_lines?: string[];
@@ -79,10 +80,11 @@ export class PromptBuilder {
 
     const compaction_summary = context.compaction_summary?.trim();
     if (compaction_summary) {
+      const compactionBody = formatCompactionForPrompt(compaction_summary);
       const inner = [
         '以下是对话早期内容的压缩摘要（仅作背景；用户当前这句话优先；不要默认把「当前问题」当成在讨论摘要里的旧话题）。',
         '摘要可能遗漏细节；若用户追问精确原话、先后顺序或需可验证复述，必须再调用 get_timeline 或 search_memories 取证，不得仅凭摘要断言。',
-        compaction_summary,
+        compactionBody,
       ].join('\n');
       const block = wrapInject('compaction', inner);
       const t = estimateTokens(block);

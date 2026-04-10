@@ -52,7 +52,7 @@
 ### 3.1 与实现对齐的事实
 
 - 消息全量在 SQLite；进窗历史受 token budget 与 `recent_turns` 等约束。
-- **Compaction**：较早轮次压成持久摘要，尾部 K 条保留原文；摘要进入 `PromptBuilder` 的 `compaction_summary`。
+- **Compaction**：较早轮次压成持久摘要，尾部 K 条保留原文；`conversation_compaction.summary_text` **默认存结构化 JSON**（`timeline` / `causal_chain` / `core_issue`），解析失败时回退为散文；进窗前由 `formatCompactionForPrompt` 展平为可读「前情提要」，**不替代**全文检索与时间线（`get_timeline` / `search_memories`）。**不在 compaction 中重复** `record_facts` 已覆盖的长期偏好与纠错。
 - **Session pruning**：较早轮的 `metadata.tool_trace` 可按配置不重复注入；细节不可再依赖「仍在 messages 数组里」。
 
 ### 3.2 模型侧纪律（写入 system / `buildToolPolicyMessage`）

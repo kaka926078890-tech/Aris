@@ -49,7 +49,7 @@ npm run dev
 ### 会话引擎（transcript + compaction + pruning）
 
 - **事实源**：消息全量在 SQLite；每轮从 transcript 组装进窗历史，并受 `PROMPT_*_BUDGET` 约束。
-- **Compaction**：当历史过长或估算超过阈值时，将更早部分压成持久摘要（`conversation_compaction` 表），**尾部 K 条消息**始终保留原文；压缩前会写入时间线事件 `compaction_flush`。
+- **Compaction**：当历史过长或估算超过阈值时，将更早部分压成持久摘要（`conversation_compaction` 表），**尾部 K 条消息**始终保留原文；压缩前会写入时间线事件 `compaction_flush`。新产生的摘要为 **JSON**（`timeline`、`causal_chain`、`core_issue`），首次解析失败会再走一轮修复提示；仍失败则按散文存盘（与旧数据兼容）。早轮**原文仍在库里**，细节靠 `get_timeline` / `search_memories`；`record_facts` 进窗行会做归一化去重。
 - **Session pruning**：较早轮的 assistant `metadata.tool_trace` 默认不重复注入（最近 N 条保留，见 `PROMPT_COMPACTION_PRUNE_METADATA_KEEP_LAST`）；需要细节时用工具按需取数。
 - **进窗拼装顺序**：`promptBuilder` 产出「首条 system + 记忆块 + `current_time` + 本轮 user」后，`mergeToolAndRuntimePolicyIntoMessages` 在**第二条**插入 **`toolPolicy`**；**`运行时强约束`**因随本轮用户输入动态变化（`executeRuntimePolicy`），放在 **`current_time` 之后、本轮 user 之前**，以免打断前方相对稳定的前缀。记忆块顺序仍为：`session_context` → `compaction` → `record_facts` → `retrieval` → `tool_summaries` → `runtime_facts` → 进窗 `user`/`assistant` → `current_time` → `运行时强约束` → 本轮 user。`PROMPT_MEMORY_BUDGET` 与历史截断逻辑不变。**不再注入** `history_time_hints`；先后顺序以 `get_timeline` 等工具取证为准。
 
