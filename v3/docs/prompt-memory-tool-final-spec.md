@@ -33,9 +33,11 @@
 为日志、调试与未来前端过滤预留**机器可读边界**（可选，不展示给最终用户）：
 
 - 建议在每类注入内容首尾使用 HTML 注释风格占位，例如：`<!-- aris:compaction -->` … `<!-- /aris:compaction -->`（若模型服务商对注释有清洗，可改为单行前缀 `[ARIS_INJECT:compaction]`）。
-- 类型枚举建议：`compaction`、`record_facts`、`retrieval`、`history_time_hints`、`tool_policy`、`engine_preamble`。
+- 类型枚举建议：`compaction`、`record_facts`、`retrieval`、`tool_policy`、`engine_preamble`。（`history_time_hints` 已下线，先后/原话走 `get_timeline`；若产品恢复轻量时间锚可再加回。）
 
 同一类型多块时带序号或由代码保证仅一块。
+
+**`运行时强约束`（`buildRuntimePolicyMessage`）**：内容随**本轮用户输入**与纠错记录动态变化（`executeRuntimePolicy`），应放在 **`current_time` 之后、本轮 `user` 之前**，与相对稳定的 `toolPolicy` 分离，减少对前缀缓存的干扰。
 
 ### 2.3 各块现有文案强化（在最终方案中一并改写）
 

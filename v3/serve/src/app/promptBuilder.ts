@@ -59,6 +59,7 @@ export class PromptBuilder {
       estimateTokens(stable_system_content) + estimateTokens(current_time_block);
 
     const memory_budget = policy.token_budget.memory;
+    /** 按变化频次排列：慢变 system 块在前，进窗对话在后，利于 prefix 缓存。 */
     const memory_messages: PromptMessage[] = [];
     let memory_tokens = 0;
 
@@ -149,44 +150,29 @@ export class PromptBuilder {
       }
     }
 
-    const history_time_hints: string[] = [];
+    const strongHistoryWindow = Math.max(2, Math.floor(policy.recent_turns * 0.6));
+    const remainingForHistory = memory_budget - memory_tokens;
+    const historyPicked: Array<{ role: 'user' | 'assistant'; content: string; t: number }> = [];
+    let historyTokens = 0;
     for (let i = recent_messages.length - 1; i >= 0; i--) {
       const msg = recent_messages[i];
       const distanceFromLatest = recent_messages.length - 1 - i;
-      const historyLocal = new Date(msg.created_at).toLocaleString('zh-CN', {
-        hour12: false,
-        month: '2-digit',
-        day: '2-digit',
-        hour: '2-digit',
-        minute: '2-digit',
-      });
-      const strongHistoryWindow = Math.max(2, Math.floor(policy.recent_turns * 0.6));
       const isOldHistory = distanceFromLatest >= strongHistoryWindow;
       const normalized = msg.content.replace(/\s+/g, ' ').trim();
       const clipped = normalized.length > 120 ? `${normalized.slice(0, 120)}...` : normalized;
       const content = isOldHistory ? clipped : normalized;
       const t = estimateTokens(content);
-      if (memory_tokens + t > memory_budget) break;
-      memory_messages.unshift({ role: msg.role, content });
-      memory_tokens += t;
-      const roleLabel = msg.role === 'user' ? '用户' : 'Aris';
-      history_time_hints.unshift(
-        `${roleLabel} @ ${historyLocal}${isOldHistory ? '（较早）' : ''}`,
-      );
+      if (historyTokens + t > remainingForHistory) break;
+      if (msg.role !== 'user' && msg.role !== 'assistant') continue;
+      historyPicked.push({ role: msg.role, content, t });
+      historyTokens += t;
     }
-
-    if (history_time_hints.length > 0) {
-      const inner = [
-        '最近历史时间锚点（仅用于语境判断，不要在回复中原样输出这些标签）：',
-        ...history_time_hints.map((item, idx) => `${idx + 1}. ${item}`),
-      ].join('\n');
-      const block = wrapInject('history_time_hints', inner);
-      const t = estimateTokens(block);
-      if (memory_tokens + t <= memory_budget) {
-        memory_messages.unshift({ role: 'system', content: block });
-        memory_tokens += t;
-      }
+    historyPicked.reverse();
+    for (const row of historyPicked) {
+      memory_messages.push({ role: row.role, content: row.content });
+      memory_tokens += row.t;
     }
+    // history_time_hints 已下线：不注入「用户@时间」列表；先后顺序须用 get_timeline 等工具取证。
 
     const user_tokens = estimateTokens(user_input);
 
@@ -210,8 +196,10 @@ export class PromptBuilder {
 }
 
 /**
- * 在固定位置插入工具策略与运行时策略，利于 LLM 服务端 prefix 缓存：
- * 稳定人格+引擎说明 → 稳定工具说明 → … 动态记忆/历史 … → 当前时间 → 运行时强约束 → user
+ * 在固定位置插入工具策略与运行时策略：
+ * - `toolPolicy`：相对稳定，紧接首条 system（人格+引擎说明）。
+ * - `运行时强约束`：由 `executeRuntimePolicy(本轮 user 文案, …)` 动态生成，随对话而变，
+ *   故放在 **current_time 之后、本轮 user 之前**，避免打断「人格 + 工具纪律 + 记忆块 + 时间」的稳定前缀。
  */
 export function mergeToolAndRuntimePolicyIntoMessages(
   messages: PromptMessage[],
@@ -227,16 +215,19 @@ export function mergeToolAndRuntimePolicyIntoMessages(
   }
   if (out[0]?.role !== 'system') {
     out.unshift({ role: 'system', content: toolPolicyMessage });
-  } else {
-    out.splice(1, 0, { role: 'system', content: toolPolicyMessage });
+    if (run) insertRuntimeBeforeLastUser(out, run);
+    return out;
   }
-  if (run) {
-    const last = out.length - 1;
-    if (last >= 0 && out[last]?.role === 'user') {
-      out.splice(last, 0, { role: 'system', content: run });
-    } else {
-      out.push({ role: 'system', content: run });
-    }
-  }
+  out.splice(1, 0, { role: 'system', content: toolPolicyMessage });
+  if (run) insertRuntimeBeforeLastUser(out, run);
   return out;
+}
+
+function insertRuntimeBeforeLastUser(out: PromptMessage[], run: string): void {
+  const last = out.length - 1;
+  if (last >= 0 && out[last]?.role === 'user') {
+    out.splice(last, 0, { role: 'system', content: run });
+  } else {
+    out.push({ role: 'system', content: run });
+  }
 }

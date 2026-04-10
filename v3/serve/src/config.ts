@@ -54,6 +54,8 @@ export const config = {
      * 用尽后若仍无正文，会再请求一轮不传 tools 的总结回复（仍失败则降级文案）。
      */
     max_tool_rounds: envIntClamped('ARIS_MAX_TOOL_ROUNDS', 20, 1, 500),
+    /** 单次补全 max_tokens；0 表示不传，用对端默认（易因默认偏小出现无提示截断） */
+    max_completion_tokens: envIntClamped('ARIS_LLM_MAX_COMPLETION_TOKENS', 0, 0, 128_000),
   },
 
   embedding: {

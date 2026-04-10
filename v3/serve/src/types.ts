@@ -142,6 +142,8 @@ export interface ILLMClient {
     model: string;
     prompt_tokens: number;
     completion_tokens: number;
+    /** OpenAI 兼容：stop / length / tool_calls / content_filter 等 */
+    finish_reason: string | null;
     tool_calls: Array<{
       id: string;
       type: 'function';
@@ -174,6 +176,8 @@ export interface ILLMClient {
     model: string;
     /** 流式最后一包可能带整次请求的 usage（需请求含 stream_options.include_usage） */
     usage?: Record<string, unknown> | null;
+    /** 末包可能出现，表示流结束原因 */
+    finish_reason?: string | null;
   }>;
 }
 

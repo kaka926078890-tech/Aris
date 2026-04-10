@@ -254,6 +254,10 @@ export class ChatService {
           consequence_hits: runtimePolicy.stats.consequence_hits,
           post_applied: consequenceRes.applied,
         },
+        llm_completion: {
+          finish_reason: llmRes.finish_reason,
+          truncated: llmRes.finish_reason === 'length',
+        },
       },
     );
 
@@ -316,6 +320,8 @@ export class ChatService {
         runtime_policy_post_applied: consequenceRes.applied,
         runtime_prefetch_tools: runtimePrefetch.calls.map((c) => c.tool_name),
         assistant_chars: assistantMsg.content.length,
+        finish_reason: llmRes.finish_reason,
+        truncated: llmRes.finish_reason === 'length',
       },
       'chat 完成',
     );
@@ -399,6 +405,8 @@ export class ChatService {
     let finalContent = '';
     let modelName = req.model || 'unknown';
     let completionTokens = 0;
+    /** 仅统计「最终展示给用户」的那轮助手 completion 的 finish_reason（不含中途 tool_calls 轮）。 */
+    let assistantFinishReason: string | null = null;
     const toolTrace: ToolTraceRound[] = [];
     if (runtimePrefetch.calls.length > 0) {
       toolTrace.push({
@@ -442,6 +450,14 @@ export class ChatService {
             if (!sawToolCallsInStream) {
               hooks.on_delta({ delta: chunk.delta });
             }
+          }
+          const fr = chunk.finish_reason;
+          if (
+            !sawToolCallsInStream &&
+            fr != null &&
+            fr !== ''
+          ) {
+            assistantFinishReason = fr;
           }
         }
 
@@ -558,6 +574,7 @@ export class ChatService {
             assistant_content: sanitizeAssistantOutput(res.content || ''),
             tool_calls: [],
           });
+          assistantFinishReason = res.finish_reason;
           finalContent = sanitizeAssistantOutput(res.content || '');
           break;
         }
@@ -571,6 +588,7 @@ export class ChatService {
         const r = await this.tryNoToolsSummaryReply(messages, req.model);
         completionTokens += r.completion_tokens;
         modelName = r.model || modelName;
+        assistantFinishReason = r.finish_reason;
         finalContent = this.composeToolExhaustionReply(r.text);
         toolTrace.push({
           round: maxToolRounds,
@@ -600,6 +618,10 @@ export class ChatService {
             matched_rules: runtimePolicy.stats.rules_hit,
             consequence_hits: runtimePolicy.stats.consequence_hits,
             post_applied: consequenceRes.applied,
+          },
+          llm_completion: {
+            finish_reason: assistantFinishReason,
+            truncated: assistantFinishReason === 'length',
           },
         },
       );
@@ -666,6 +688,8 @@ export class ChatService {
           runtime_policy_post_applied: consequenceRes.applied,
           runtime_prefetch_tools: runtimePrefetch.calls.map((c) => c.tool_name),
           assistant_chars: assistantMsg.content.length,
+          finish_reason: assistantFinishReason,
+          truncated: assistantFinishReason === 'length',
         },
         'chat_stream 完成',
       );
@@ -685,7 +709,12 @@ export class ChatService {
   private async tryNoToolsSummaryReply(
     messages: PromptMessage[],
     model?: string,
-  ): Promise<{ text: string; completion_tokens: number; model: string }> {
+  ): Promise<{
+    text: string;
+    completion_tokens: number;
+    model: string;
+    finish_reason: string | null;
+  }> {
     const forced: PromptMessage[] = [
       ...messages,
       { role: 'system', content: TOOL_EXHAUSTION_NUDGE_SYSTEM },
@@ -695,6 +724,7 @@ export class ChatService {
       text: sanitizeAssistantOutput(res.content || ''),
       completion_tokens: res.completion_tokens,
       model: res.model,
+      finish_reason: res.finish_reason,
     };
   }
 
@@ -1109,6 +1139,7 @@ export class ChatService {
     content: string;
     model: string;
     completion_tokens: number;
+    finish_reason: string | null;
     tool_trace: ToolTraceRound[];
   }> {
     const tools = this.chatTools.getDefinitions();
@@ -1116,6 +1147,7 @@ export class ChatService {
     let finalContent = '';
     let modelName = model || 'unknown';
     let completionTokens = 0;
+    let finishReason: string | null = null;
     const toolTrace: ToolTraceRound[] = [];
     const maxToolRounds = config.llm.max_tool_rounds;
     if (runtimePrefetchCalls.length > 0) {
@@ -1158,6 +1190,7 @@ export class ChatService {
           },
           '工具轮次结束（无工具调用）',
         );
+        finishReason = res.finish_reason;
         finalContent = sanitizeAssistantOutput(res.content || '');
         break;
       }
@@ -1227,6 +1260,7 @@ export class ChatService {
       const r = await this.tryNoToolsSummaryReply(messages, model);
       completionTokens += r.completion_tokens;
       modelName = r.model || modelName;
+      finishReason = r.finish_reason;
       finalContent = this.composeToolExhaustionReply(r.text);
       toolTrace.push({
         round: maxToolRounds,
@@ -1241,6 +1275,7 @@ export class ChatService {
       content: finalContent,
       model: modelName,
       completion_tokens: completionTokens,
+      finish_reason: finishReason,
       tool_trace: toolTrace,
     };
   }

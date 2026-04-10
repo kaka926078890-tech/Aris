@@ -41,31 +41,6 @@ export function sanitizeAssistantOutput(text: string): string {
     .replace(/\n{3,}/g, '\n\n')
     .trim();
 
-  return closeDanglingTail(normalized);
-}
-
-function closeDanglingTail(text: string): string {
-  if (!text) return text;
-  const trimmed = text.trimEnd();
-  if (!trimmed) return trimmed;
-
-  // Hard stop for common unfinished tails.
-  if (
-    /(我\.{3,}|我…{1,}|但是\.{3,}|但是…{1,}|所以\.{3,}|所以…{1,}|然后\.{3,}|然后…{1,})$/u.test(
-      trimmed,
-    )
-  ) {
-    return `${trimmed}先说到这。`;
-  }
-
-  // Unclosed quote/bracket with dangling ellipsis.
-  if (/[“"（(][^”")）)]*$/.test(trimmed) && /(\.{3,}|…{1,})$/.test(trimmed)) {
-    return `${trimmed}先说到这。`;
-  }
-
-  // Generic dangling punctuation endings.
-  if (/[，、；：\-—]$/.test(trimmed)) return `${trimmed}。`;
-  if (/(\.{3,}|…{1,})$/.test(trimmed)) return `${trimmed}先说到这。`;
-  return trimmed;
+  return normalized;
 }
 

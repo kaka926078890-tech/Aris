@@ -99,13 +99,31 @@ export class OpenAILLMClient implements ILLMClient {
           'LLM request（摘要）',
         );
       }
-      const res = await this.client.chat.completions.create({
+      const createParams: OpenAI.Chat.ChatCompletionCreateParamsNonStreaming = {
         model: effectiveModel,
         messages: apiMessages,
         tools,
-      });
+        stream: false,
+      };
+      if (config.llm.max_completion_tokens > 0) {
+        createParams.max_tokens = config.llm.max_completion_tokens;
+      }
+      const res: OpenAI.Chat.ChatCompletion =
+        await this.client.chat.completions.create(createParams);
 
-      const msg = res.choices[0]?.message;
+      const choice0 = res.choices[0];
+      const finishReason = choice0?.finish_reason;
+      if (finishReason === 'length') {
+        logger.warn(
+          {
+            model: res.model,
+            finish_reason: finishReason,
+            completion_tokens: res.usage?.completion_tokens,
+          },
+          'LLM：助手回复可能因输出长度上限被截断（finish_reason=length）；可在请求中提高 max_tokens 或缩短上文',
+        );
+      }
+      const msg = choice0?.message;
       const content = msg?.content ?? '';
       const toolCalls = (msg?.tool_calls ?? [])
         .filter((tc): tc is { id: string; type: 'function'; function: { name: string; arguments: string } } =>
@@ -135,6 +153,7 @@ export class OpenAILLMClient implements ILLMClient {
         model: res.model,
         prompt_tokens: res.usage?.prompt_tokens ?? 0,
         completion_tokens: res.usage?.completion_tokens ?? 0,
+        finish_reason: (finishReason as string | null | undefined) ?? null,
         tool_calls: toolCalls,
       };
     } catch (err: unknown) {
@@ -170,6 +189,7 @@ export class OpenAILLMClient implements ILLMClient {
     }>;
     model: string;
     usage?: Record<string, unknown> | null;
+    finish_reason?: string | null;
   }> {
     const effectiveModel = model || config.llm.default_model;
     const streamStartedAt = Date.now();
@@ -230,6 +250,9 @@ export class OpenAILLMClient implements ILLMClient {
         tools,
         stream: true,
       };
+      if (config.llm.max_completion_tokens > 0) {
+        streamParams.max_tokens = config.llm.max_completion_tokens;
+      }
       if (config.llm.stream_include_usage) {
         streamParams.stream_options = { include_usage: true };
       }
@@ -239,6 +262,7 @@ export class OpenAILLMClient implements ILLMClient {
         model?: string;
         usage?: Record<string, unknown> | null;
         choices: Array<{
+          finish_reason?: string | null;
           delta?: {
             content?: string | null;
             tool_calls?: Array<{
@@ -250,6 +274,13 @@ export class OpenAILLMClient implements ILLMClient {
           };
         }>;
       }>) {
+        const streamFinish = chunk.choices?.[0]?.finish_reason;
+        if (streamFinish === 'length') {
+          logger.warn(
+            { model: chunk.model ?? effectiveModel, finish_reason: streamFinish },
+            'LLM stream：助手回复可能因输出长度上限被截断（finish_reason=length）',
+          );
+        }
         if (chunk.usage && typeof chunk.usage === 'object') {
           logLlmUsage(
             logger,
@@ -278,12 +309,20 @@ export class OpenAILLMClient implements ILLMClient {
           chunk.usage && typeof chunk.usage === 'object'
             ? (chunk.usage as unknown as Record<string, unknown>)
             : undefined;
-        if (!delta && tool_calls.length === 0 && !usage) continue;
+        if (
+          !delta &&
+          tool_calls.length === 0 &&
+          !usage &&
+          streamFinish == null
+        ) {
+          continue;
+        }
         yield {
           delta,
           tool_calls,
           model: chunk.model || effectiveModel,
           usage: usage ?? null,
+          finish_reason: streamFinish,
         };
       }
     } catch (err: unknown) {
