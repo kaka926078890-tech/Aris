@@ -7,6 +7,7 @@ export enum Panel {
   Monitoring = "monitoring",
   Prompt = "prompt",
   Settings = "settings",
+  RetrievalLab = "retrieval-lab",
 }
 
 export interface Message {

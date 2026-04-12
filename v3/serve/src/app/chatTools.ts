@@ -10,6 +10,8 @@ import { TimelineRepo } from '../infra/timelineRepo.js';
 import type { ConversationContextRepo } from '../infra/conversationContextRepo.js';
 import { config } from '../config.js';
 import { WebResearchEngine } from './webResearch.js';
+import { loadPromptPolicy } from './promptPolicy.js';
+import { runHybridRetrieval, normalizeForDedup } from './memoryRetrieval.js';
 
 const PREFERENCE_KINDS: PreferenceMemoryKind[] = [
   'preference',
@@ -17,17 +19,6 @@ const PREFERENCE_KINDS: PreferenceMemoryKind[] = [
   'project_context',
   'reference_pointer',
 ];
-
-function scoreWithTimeDecay(
-  score: number,
-  createdAt: string | undefined,
-  lambdaPerDay: number,
-): number {
-  if (!lambdaPerDay || lambdaPerDay <= 0 || !createdAt) return score;
-  const days = (Date.now() - new Date(createdAt).getTime()) / 86_400_000;
-  if (days <= 0) return score;
-  return score * Math.exp(-days * lambdaPerDay);
-}
 
 type ToolDef = {
   type: 'function';
@@ -357,23 +348,34 @@ export class ChatTools {
     const query = String(args.query ?? '').trim();
     const limit = Math.max(1, Math.min(20, Number(args.limit ?? 6)));
     if (!query) return { ok: false, error: 'query 不能为空' };
-    const { vectors } = await this.embeddingClient.embed([query]);
-    const qv = vectors[0];
-    if (!qv) return { ok: true, memories: [], text: '（无可用向量）' };
-    const rows = await this.vectorStore.query(qv, limit * 3, 0.45);
-    const lambda = config.prompt.retrieval.time_decay_per_day;
-    const ranked = rows
-      .map((r) => ({
-        r,
-        adj: scoreWithTimeDecay(r.score, r.metadata.source_created_at, lambda),
-      }))
-      .sort((a, b) => b.adj - a.adj);
-    const picked = ranked.slice(0, limit).map(({ r, adj }) => ({
-      score: r.score,
-      adjusted_score: Number(adj.toFixed(6)),
-      kind: r.metadata.source_kind,
-      conversation_id: r.metadata.conversation_id,
-      text: r.metadata.source_text,
+    const policy = loadPromptPolicy();
+    if (!policy.retrieval.enabled) {
+      return { ok: true, memories: [], text: '（记忆检索已关闭）' };
+    }
+    const ignoredKeys = this.recordRepo
+      .get_ignored_topics()
+      .map((t) => normalizeForDedup(t))
+      .filter(Boolean);
+    const convId = this.conversationRepo.get_current_id() ?? '';
+    const hybrid = await runHybridRetrieval({
+      queryText: query,
+      currentConversationId: convId,
+      policy,
+      embeddingClient: this.embeddingClient,
+      vectorStore: this.vectorStore,
+      messageRepo: this.messageRepo,
+      excludeCurrentConversation: false,
+      ignoredTopicKeys: ignoredKeys,
+      applyTurnMessageQuota: false,
+      maxPick: limit,
+    });
+    const picked = hybrid.debug.hits.slice(0, limit).map((h) => ({
+      score: h.score,
+      adjusted_score: h.score,
+      kind: h.kind,
+      conversation_id: h.conversation_id,
+      text: h.full_text,
+      retrieval_origin: h.retrieval_origin,
     }));
     return {
       ok: true,

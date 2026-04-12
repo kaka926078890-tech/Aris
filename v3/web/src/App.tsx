@@ -9,6 +9,7 @@ import {
   Terminal, 
   Settings as SettingsIcon,
   Cpu,
+  FlaskConical,
   ChevronLeft,
   ChevronRight,
   ChevronDown,
@@ -28,6 +29,7 @@ import MemoryPanel from "@/src/components/panels/MemoryPanel";
 import MonitoringPanel from "@/src/components/panels/MonitoringPanel";
 import PromptPreviewPanel from "@/src/components/panels/PromptPreviewPanel";
 import SettingsPanel from "@/src/components/panels/SettingsPanel";
+import RetrievalDebugPanel from "@/src/components/panels/RetrievalDebugPanel";
 
 function parsePanelFromHash(hash: string): Panel | null {
   const key = hash.replace(/^#\/?/, "").split("?")[0];
@@ -102,6 +104,7 @@ export default function App() {
     { id: Panel.VectorDB, icon: <Database size={18} />, label: "向量库" },
     { id: Panel.UserAris, icon: <UserCircle size={18} />, label: "用户画像" },
     { id: Panel.Memory, icon: <Brain size={18} />, label: "语义记忆" },
+    { id: Panel.RetrievalLab, icon: <FlaskConical size={18} />, label: "检索实验室" },
     { id: Panel.Monitoring, icon: <BarChart3 size={18} />, label: "监控" },
   ];
 
@@ -121,12 +124,22 @@ export default function App() {
             onConversationSelect={updateCurrentConversation}
           />
         );
-      case Panel.VectorDB: return <VectorDBPanel />;
-      case Panel.UserAris: return <UserArisPanel />;
-      case Panel.Memory: return <MemoryPanel />;
-      case Panel.Monitoring: return <MonitoringPanel />;
+      case Panel.VectorDB:
+        return (
+          <VectorDBPanel
+            apiBaseUrl={api_base_url}
+            conversationId={activeConversationId}
+          />
+        );
+      case Panel.UserAris:
+        return <UserArisPanel apiBaseUrl={api_base_url} />;
+      case Panel.Memory:
+        return <MemoryPanel apiBaseUrl={api_base_url} />;
+      case Panel.Monitoring:
+        return <MonitoringPanel apiBaseUrl={api_base_url} />;
       case Panel.Prompt: return <PromptPreviewPanel />;
       case Panel.Settings: return <SettingsPanel />;
+      case Panel.RetrievalLab: return <RetrievalDebugPanel />;
       default:
         return (
           <ChatPanel

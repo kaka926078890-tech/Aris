@@ -36,27 +36,15 @@ import {
   type RuntimePolicyExecution,
 } from './runtimePolicy.js';
 import { config } from '../config.js';
+import {
+  runHybridRetrieval,
+  emptyHybridRetrievalResult,
+  normalizeForDedup,
+  type HybridRetrievalResult,
+  type HybridPipelineDebug,
+} from './memoryRetrieval.js';
 
-interface RetrievalHitDebug {
-  scope: 'current' | 'cross';
-  kind: 'turn' | 'message';
-  score: number;
-  text_preview: string;
-}
-
-interface RetrievalResult {
-  lines: string[];
-  debug: {
-    candidates: number;
-    candidates_after_scope_filter: number;
-    dropped_current: number;
-    dropped_dedup: number;
-    selected: number;
-    selected_turn: number;
-    selected_message: number;
-    hits: RetrievalHitDebug[];
-  };
-}
+type RetrievalResult = HybridRetrievalResult;
 
 /** 工具轮用尽后，追加 system 约束，请求一轮不传 tools 的总结 */
 const TOOL_EXHAUSTION_NUDGE_SYSTEM =
@@ -67,17 +55,6 @@ const TOOL_EXHAUSTION_STATIC =
 
 const TOOL_EXHAUSTION_USER_PREFIX =
   '【提示】本回合工具调用次数已达上限；以下仅依据已返回的工具结果与上文作答。\n\n';
-
-function retrievalScoreWithDecay(
-  score: number,
-  createdAt: string | undefined,
-  lambdaPerDay: number,
-): number {
-  if (!lambdaPerDay || lambdaPerDay <= 0 || !createdAt) return score;
-  const days = (Date.now() - new Date(createdAt).getTime()) / 86_400_000;
-  if (days <= 0) return score;
-  return score * Math.exp(-days * lambdaPerDay);
-}
 
 export class ChatService {
   private policy: PromptPolicyConfig;
@@ -150,6 +127,80 @@ export class ChatService {
     };
 
     return { conversation_id: conversationId, trace };
+  }
+
+  /**
+   * 检索调试：返回混合检索流水线、融合权重来源、将注入的 retrieval 块（未做 memory token 预算裁剪）。
+   * weight_* 仅本请求覆盖，不写库。
+   */
+  async retrievalDebugPreview(req: {
+    message: string;
+    conversation_id?: string;
+    reply_to_message_id?: string;
+    weight_fts?: number;
+    weight_vector?: number;
+  }): Promise<{
+    query_text: string;
+    conversation_id: string | null;
+    exclude_current_conversation: boolean;
+    retrieval: HybridRetrievalResult;
+    policy_snapshot: {
+      retrieval_enabled: boolean;
+      top_k_turn: number;
+      top_k_message: number;
+      fts_enabled: boolean;
+      fts_top_k: number;
+      score_threshold: number;
+    };
+    pipeline: HybridPipelineDebug | null;
+  }> {
+    const conversation = req.conversation_id
+      ? this.conversationRepo.find_by_id(req.conversation_id)
+      : null;
+    const conversationId =
+      conversation?.id ?? this.conversationRepo.get_current_id();
+    const userText = this.buildUserTextWithReply(req as ChatPreviewRequest);
+    const ignoredKeys = this.recordRepo
+      .get_ignored_topics()
+      .map((t) => normalizeForDedup(t))
+      .filter(Boolean);
+    const hasOverride =
+      typeof req.weight_fts === 'number' && typeof req.weight_vector === 'number';
+    const retrieval = await runHybridRetrieval({
+      queryText: userText,
+      currentConversationId: conversationId ?? '',
+      policy: this.policy,
+      embeddingClient: this.embeddingClient,
+      vectorStore: this.vectorStore,
+      messageRepo: this.messageRepo,
+      excludeCurrentConversation:
+        this.policy.retrieval.exclude_current_conversation,
+      ignoredTopicKeys: ignoredKeys,
+      applyTurnMessageQuota: true,
+      maxPick:
+        Math.max(0, this.policy.retrieval.top_k_turn) +
+        Math.max(0, this.policy.retrieval.top_k_message),
+      fusionWeightsOverride: hasOverride
+        ? { weight_fts: req.weight_fts!, weight_vector: req.weight_vector! }
+        : null,
+      collectPipeline: true,
+    });
+    return {
+      query_text: userText,
+      conversation_id: conversationId,
+      exclude_current_conversation:
+        this.policy.retrieval.exclude_current_conversation,
+      retrieval,
+      policy_snapshot: {
+        retrieval_enabled: this.policy.retrieval.enabled,
+        top_k_turn: this.policy.retrieval.top_k_turn,
+        top_k_message: this.policy.retrieval.top_k_message,
+        fts_enabled: this.policy.retrieval.fts_enabled,
+        fts_top_k: this.policy.retrieval.fts_top_k,
+        score_threshold: this.policy.retrieval.score_threshold,
+      },
+      pipeline: retrieval.pipeline ?? null,
+    };
   }
 
   async chat(req: ChatRequest): Promise<ChatResponse> {
@@ -876,204 +927,38 @@ export class ChatService {
     currentConversationId: string,
   ): Promise<RetrievalResult> {
     if (!this.policy.retrieval.enabled) {
-      return {
-        lines: [],
-        debug: {
-          candidates: 0,
-          candidates_after_scope_filter: 0,
-          dropped_current: 0,
-          dropped_dedup: 0,
-          selected: 0,
-          selected_turn: 0,
-          selected_message: 0,
-          hits: [],
-        },
-      };
+      return emptyHybridRetrievalResult();
     }
     if (!queryText.trim()) {
-      return {
-        lines: [],
-        debug: {
-          candidates: 0,
-          candidates_after_scope_filter: 0,
-          dropped_current: 0,
-          dropped_dedup: 0,
-          selected: 0,
-          selected_turn: 0,
-          selected_message: 0,
-          hits: [],
-        },
-      };
+      return emptyHybridRetrievalResult();
+    }
+
+    const topKTurn = Math.max(0, this.policy.retrieval.top_k_turn);
+    const topKMessage = Math.max(0, this.policy.retrieval.top_k_message);
+    const maxPick = topKTurn + topKMessage;
+    if (maxPick <= 0) {
+      return emptyHybridRetrievalResult();
     }
 
     try {
-      const { vectors } = await this.embeddingClient.embed([queryText]);
-      const queryVector = vectors[0];
-      if (!queryVector) {
-        return {
-          lines: [],
-          debug: {
-            candidates: 0,
-            candidates_after_scope_filter: 0,
-            dropped_current: 0,
-            dropped_dedup: 0,
-            selected: 0,
-            selected_turn: 0,
-            selected_message: 0,
-            hits: [],
-          },
-        };
-      }
-
-      const topKTurn = Math.max(0, this.policy.retrieval.top_k_turn);
-      const topKMessage = Math.max(0, this.policy.retrieval.top_k_message);
-      const totalTarget = topKTurn + topKMessage;
-      if (totalTarget <= 0) {
-        return {
-          lines: [],
-          debug: {
-            candidates: 0,
-            candidates_after_scope_filter: 0,
-            dropped_current: 0,
-            dropped_dedup: 0,
-            selected: 0,
-            selected_turn: 0,
-            selected_message: 0,
-            hits: [],
-          },
-        };
-      }
-
       const ignored = this.recordRepo.get_ignored_topics();
       const ignoredKeys = ignored.map((t) => normalizeForDedup(t)).filter(Boolean);
-
-      const candidates = await this.vectorStore.query(
-        queryVector,
-        Math.max(totalTarget * 4, 20),
-        this.policy.retrieval.score_threshold,
-      );
-      let droppedCurrent = 0;
-      const scopedCandidates = candidates.filter((item) => {
-        if (!this.policy.retrieval.exclude_current_conversation) return true;
-        const isCurrent = item.metadata.conversation_id === currentConversationId;
-        if (isCurrent) droppedCurrent += 1;
-        return !isCurrent;
+      return await runHybridRetrieval({
+        queryText,
+        currentConversationId,
+        policy: this.policy,
+        embeddingClient: this.embeddingClient,
+        vectorStore: this.vectorStore,
+        messageRepo: this.messageRepo,
+        excludeCurrentConversation:
+          this.policy.retrieval.exclude_current_conversation,
+        ignoredTopicKeys: ignoredKeys,
+        applyTurnMessageQuota: true,
+        maxPick,
       });
-
-      const lambda = this.policy.retrieval.time_decay_per_day;
-      const ranked = scopedCandidates
-        .map((item) => ({
-          item,
-          adj: retrievalScoreWithDecay(
-            item.score,
-            item.metadata.source_created_at,
-            lambda,
-          ),
-        }))
-        .sort((a, b) => b.adj - a.adj);
-
-      const picked: string[] = [];
-      const seenTexts = new Set<string>();
-      const hits: RetrievalHitDebug[] = [];
-      let droppedDedup = 0;
-      let turnCount = 0;
-      let messageCount = 0;
-      const historyRows =
-        currentConversationId
-          ? this.messageRepo.find_by_conversation(
-              currentConversationId,
-              this.policy.recent_turns * 2,
-            )
-          : [];
-      const historyDedupSet = new Set<string>();
-      for (const row of historyRows) {
-        const norm = normalizeForDedup(row.content);
-        if (norm) historyDedupSet.add(norm);
-      }
-
-      for (const { item } of ranked) {
-        if (
-          item.metadata.source_kind === 'turn' &&
-          turnCount >= topKTurn
-        ) {
-          continue;
-        }
-        if (
-          item.metadata.source_kind === 'message' &&
-          messageCount >= topKMessage
-        ) {
-          continue;
-        }
-        const rawText = item.metadata.source_text?.trim();
-        if (!rawText) continue;
-        if (ignoredKeys.length) {
-          const normText = normalizeForDedup(rawText);
-          if (normText && ignoredKeys.some((k) => k && normText.includes(k))) {
-            continue;
-          }
-        }
-        if (seenTexts.has(rawText)) continue;
-        const dedupKey = normalizeForDedup(rawText);
-        if (dedupKey && historyDedupSet.has(dedupKey)) {
-          droppedDedup += 1;
-          continue;
-        }
-        const clipped =
-          rawText.length > 280 ? `${rawText.slice(0, 280)}...` : rawText;
-
-        const scopeLabel =
-          item.metadata.conversation_id === currentConversationId
-            ? '当前会话'
-            : '跨会话';
-        const scope = item.metadata.conversation_id === currentConversationId
-          ? 'current'
-          : 'cross';
-        const kindLabel =
-          item.metadata.source_kind === 'turn' ? '对话片段' : '单条消息';
-        const kind = item.metadata.source_kind === 'turn' ? 'turn' : 'message';
-        picked.push(
-          `[${scopeLabel}/${kindLabel}/score:${item.score.toFixed(3)}] ${clipped}`,
-        );
-        hits.push({
-          scope,
-          kind,
-          score: Number(item.score.toFixed(4)),
-          text_preview: clipped,
-        });
-        seenTexts.add(rawText);
-        if (item.metadata.source_kind === 'turn') turnCount += 1;
-        if (item.metadata.source_kind === 'message') messageCount += 1;
-        if (picked.length >= totalTarget) break;
-      }
-
-      return {
-        lines: picked,
-        debug: {
-          candidates: candidates.length,
-          candidates_after_scope_filter: scopedCandidates.length,
-          dropped_current: droppedCurrent,
-          dropped_dedup: droppedDedup,
-          selected: picked.length,
-          selected_turn: turnCount,
-          selected_message: messageCount,
-          hits,
-        },
-      };
     } catch (err) {
       logger.warn({ err }, '检索记忆失败，回退为仅最近历史');
-      return {
-        lines: [],
-        debug: {
-          candidates: 0,
-          candidates_after_scope_filter: 0,
-          dropped_current: 0,
-          dropped_dedup: 0,
-          selected: 0,
-          selected_turn: 0,
-          selected_message: 0,
-          hits: [],
-        },
-      };
+      return emptyHybridRetrievalResult();
     }
   }
 
@@ -1375,15 +1260,6 @@ function summarizeToolResult(toolName: string, result: Record<string, unknown>):
     return `网页抓取正文 ${chars} 字`;
   }
   return '工具已执行';
-}
-
-function normalizeForDedup(text: string): string {
-  return text
-    .replace(/\s+/g, ' ')
-    .replace(/[“”"']/g, '')
-    .replace(/[，。！？、,.!?;；:：\-—]/g, '')
-    .trim()
-    .toLowerCase();
 }
 
 function safeJsonParse(raw: string): Record<string, unknown> {

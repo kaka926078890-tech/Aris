@@ -66,6 +66,12 @@ export interface PromptPolicyConfig {
     exclude_current_conversation: boolean;
     /** 每天衰减系数 λ，0 关闭 */
     time_decay_per_day: number;
+    /** SQLite FTS5 消息全文索引；与向量加权融合 */
+    fts_enabled: boolean;
+    fts_top_k: number;
+    /** 融合分 = w_fts * norm(fts) + w_vector * norm(vector)，由 min-max 归一化；可被 Web 写入 settings 覆盖 */
+    fusion_weight_fts: number;
+    fusion_weight_vector: number;
   };
   compaction: {
     enabled: boolean;
