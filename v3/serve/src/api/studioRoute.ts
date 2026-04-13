@@ -160,7 +160,7 @@ export function registerStudioRoutes(app: FastifyInstance, deps: StudioRouteDeps
     const db = getDatabase();
     const prefRows = db
       .prepare(
-        `SELECT topic, summary, memory_kind, why_context, how_to_apply
+        `SELECT id, topic, summary, memory_kind, why_context, how_to_apply
          FROM preferences
          WHERE superseded_by_id IS NULL
            AND (expires_at IS NULL OR datetime(expires_at) > datetime('now'))
@@ -168,6 +168,7 @@ export function registerStudioRoutes(app: FastifyInstance, deps: StudioRouteDeps
          LIMIT 200`,
       )
       .all() as Array<{
+      id: string;
       topic: string;
       summary: string;
       memory_kind: string;
@@ -198,8 +199,39 @@ export function registerStudioRoutes(app: FastifyInstance, deps: StudioRouteDeps
       preferences_text: preferences.length ? preferences.join('\n') : '（暂无）',
       corrections_text: corrections.length ? corrections.join('\n') : '（暂无）',
       forbidden_text: forbidden.length ? forbidden.join('\n') : '',
+      /** 含 id，供 Studio 删除重复条等维护操作 */
+      preferences_index: prefRows.map((r) => ({
+        id: r.id,
+        memory_kind: r.memory_kind,
+        topic: r.topic,
+        summary: r.summary,
+        why_context: r.why_context,
+        how_to_apply: r.how_to_apply,
+      })),
     };
   });
+
+  app.delete<{
+    Params: { id: string };
+  }>(
+    '/studio/preferences/:id',
+    {
+      schema: {
+        params: {
+          type: 'object',
+          required: ['id'],
+          properties: { id: { type: 'string', minLength: 1 } },
+        },
+      },
+    },
+    async (request, reply) => {
+      const ok = deps.recordRepo.delete_preference(request.params.id);
+      if (!ok) {
+        return reply.status(404).send({ ok: false, error: 'NOT_FOUND' });
+      }
+      return { ok: true, id: request.params.id };
+    },
+  );
 
   app.put<{
     Body: { topics: string[] };

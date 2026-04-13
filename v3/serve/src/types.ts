@@ -275,6 +275,8 @@ export interface IRecordRepo {
   list_preferences_by_memory_kinds(kinds: string[], limit: number): PreferenceEntry[];
   /** 仅注入进窗：preference + 未过期 project_context */
   list_preferences_for_prompt(limit: number): PreferenceEntry[];
+  /** 按 id 物理删除一条偏好（Studio 维护用）；不存在返回 false */
+  delete_preference(id: string): boolean;
   add_correction(payload: {
     previous: string;
     correction: string;

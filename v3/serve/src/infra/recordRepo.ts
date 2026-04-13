@@ -258,6 +258,24 @@ export class RecordRepo implements IRecordRepo {
     return rows.map(mapPreferenceRow);
   }
 
+  delete_preference(id: string): boolean {
+    const db = getDatabase();
+    const row = db.prepare('SELECT id, topic, memory_kind FROM preferences WHERE id = ?').get(
+      id,
+    ) as { id: string; topic: string; memory_kind: string } | undefined;
+    if (!row) return false;
+    db.prepare('DELETE FROM preferences WHERE id = ?').run(id);
+    this.timelineRepo.add({
+      id: crypto.randomUUID(),
+      conversation_id: null,
+      event_type: 'record_preference_deleted',
+      role: null,
+      message_id: null,
+      content: `preference_deleted: id=${row.id} kind=${row.memory_kind} topic=${row.topic}`,
+    });
+    return true;
+  }
+
   add_correction(payload: {
     previous: string;
     correction: string;

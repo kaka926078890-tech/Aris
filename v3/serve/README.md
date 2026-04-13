@@ -35,6 +35,8 @@ npm run dev
 - `PUT /retrieval-fusion`（请求体：`{ "weight_fts": number, "weight_vector": number }`，服务端归一化后写入 `settings`）
 - `DELETE /retrieval-fusion`（清除数据库中的权重覆盖，恢复为环境变量默认）
 - `POST /retrieval/debug-preview`（检索实验室：请求体含 `message`；可选 `conversation_id`、`reply_to_message_id`、临时 `weight_fts`/`weight_vector`；返回向量池、FTS 池、融合排序、逐条锁定日志、与 PromptBuilder 一致的 `injected_retrieval_block`）
+- `GET /studio/memory`（记忆面板数据源；除 `*_text` 外含 **`preferences_index`**：每条 `preferences` 的 `id`/`topic`/`memory_kind` 等，便于去重维护）
+- `DELETE /studio/preferences/:id`（按主键删除一条 `preferences` 行；不存在返回 404；会写入 timeline 事件 `record_preference_deleted`）
 
 ### post_/chat 请求体（snake_case）
 
