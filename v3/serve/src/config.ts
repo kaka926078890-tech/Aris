@@ -114,6 +114,13 @@ export const config = {
       ),
       /** 按消息距今天数衰减检索分：final = score * exp(-days * λ)；0 表示关闭 */
       time_decay_per_day: envFloat('PROMPT_RETRIEVAL_TIME_DECAY_PER_DAY', 0),
+      fts_enabled: envBool('PROMPT_RETRIEVAL_FTS_ENABLED', true),
+      fts_top_k: envIntClamped('PROMPT_RETRIEVAL_FTS_TOP_K', 40, 5, 200),
+      fusion_weight_fts: envFloat('PROMPT_RETRIEVAL_FUSION_WEIGHT_FTS', 0.4),
+      fusion_weight_vector: envFloat(
+        'PROMPT_RETRIEVAL_FUSION_WEIGHT_VECTOR',
+        0.6,
+      ),
     },
     /** OpenClaw 式：transcript 全量落库，进窗时 compaction + 尾部原文 + 元数据裁剪 */
     compaction: {
@@ -128,6 +135,11 @@ export const config = {
   log: {
     level: env('LOG_LEVEL', 'info'),
     pretty: envBool('LOG_PRETTY', true),
+    /**
+     * pino-pretty 是否使用 ANSI 着色。Windows 默认 false：MinGW/Cursor 等常吞掉 ESC，
+     * 会出现中文旁残留 `[39m` 等；在 Windows Terminal 需要彩色时可设 LOG_COLOR=true。
+     */
+    color: envBool('LOG_COLOR', process.platform !== 'win32'),
     /** true 时在终端打印完整 messages 内容（调试）；默认仅摘要条数与字符量 */
     debug_llm_request_body: envBool('ARIS_DEBUG_LLM_REQUEST_BODY', false),
   },

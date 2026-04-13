@@ -197,6 +197,17 @@ export class PromptBuilder {
   }
 }
 
+/** 与 build() 中 retrieval 块一致，供检索调试页展示「将注入的正文」 */
+export function buildRetrievalMemoryBlock(retrieval_lines: string[]): string | null {
+  if (retrieval_lines.length === 0) return null;
+  const inner = [
+    '以下是与当前问题语义相关的历史片段（可能来自其他会话），仅在确实相关时参考。',
+    '引用时不要假装是「用户刚才说的」；跨会话内容用「你以前提到过」等表述。',
+    ...retrieval_lines.map((item, idx) => `${idx + 1}. ${item}`),
+  ].join('\n');
+  return wrapInject('retrieval', inner);
+}
+
 /**
  * 在固定位置插入工具策略与运行时策略：
  * - `toolPolicy`：相对稳定，紧接首条 system（人格+引擎说明）。

@@ -4,13 +4,16 @@ import { logger } from '../logger.js';
 import { AppError } from '../errors.js';
 import { registerChatRoutes } from './chatRoute.js';
 import { registerConversationRoutes } from './conversationRoute.js';
+import { registerRetrievalFusionRoutes } from './retrievalFusionRoute.js';
+import { registerStudioRoutes } from './studioRoute.js';
 import type { ChatService } from '../app/chatService.js';
-import type { IConversationRepo, IMessageRepo } from '../types.js';
+import type { IConversationRepo, IMessageRepo, IRecordRepo } from '../types.js';
 
 export interface ServerDeps {
   chatService: ChatService;
   conversationRepo: IConversationRepo;
   messageRepo: IMessageRepo;
+  recordRepo: IRecordRepo;
 }
 
 export async function createServer(deps: ServerDeps) {
@@ -73,6 +76,12 @@ export async function createServer(deps: ServerDeps) {
 
   registerChatRoutes(app, deps.chatService);
   registerConversationRoutes(app, deps.conversationRepo, deps.messageRepo);
+  registerRetrievalFusionRoutes(app, deps.chatService);
+  registerStudioRoutes(app, {
+    chatService: deps.chatService,
+    recordRepo: deps.recordRepo,
+    conversationRepo: deps.conversationRepo,
+  });
 
   return app;
 }

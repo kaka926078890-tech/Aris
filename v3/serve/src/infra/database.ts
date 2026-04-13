@@ -197,6 +197,45 @@ const migrations: Migration[] = [
       INSERT OR IGNORE INTO settings (key, value) VALUES ('user_ignored_topics_json', '[]');
     `,
   },
+  {
+    name: '009_messages_fts5',
+    sql: `
+      CREATE VIRTUAL TABLE IF NOT EXISTS messages_fts USING fts5(
+        content,
+        message_id UNINDEXED,
+        conversation_id UNINDEXED,
+        created_at UNINDEXED,
+        tokenize = 'unicode61'
+      );
+
+      CREATE TRIGGER IF NOT EXISTS tr_messages_fts_ai
+      AFTER INSERT ON messages
+      WHEN new.role IN ('user','assistant')
+      BEGIN
+        INSERT INTO messages_fts(content, message_id, conversation_id, created_at)
+        VALUES (new.content, new.id, new.conversation_id, new.created_at);
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS tr_messages_fts_au
+      AFTER UPDATE ON messages
+      BEGIN
+        DELETE FROM messages_fts WHERE message_id = old.id;
+        INSERT INTO messages_fts(content, message_id, conversation_id, created_at)
+        SELECT new.content, new.id, new.conversation_id, new.created_at
+        WHERE new.role IN ('user','assistant');
+      END;
+
+      CREATE TRIGGER IF NOT EXISTS tr_messages_fts_ad
+      AFTER DELETE ON messages
+      BEGIN
+        DELETE FROM messages_fts WHERE message_id = old.id;
+      END;
+
+      INSERT INTO messages_fts(content, message_id, conversation_id, created_at)
+      SELECT content, id, conversation_id, created_at FROM messages
+      WHERE role IN ('user','assistant');
+    `,
+  },
 ];
 
 function runMigrations(db: Database.Database): void {

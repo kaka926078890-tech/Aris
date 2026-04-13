@@ -4,7 +4,12 @@ import { config } from './config.js';
 export const logger = pino({
   level: config.log.level,
   ...(config.log.pretty
-    ? { transport: { target: 'pino-pretty' } }
+    ? {
+        transport: {
+          target: 'pino-pretty',
+          options: { colorize: config.log.color },
+        },
+      }
     : {}),
 });
 

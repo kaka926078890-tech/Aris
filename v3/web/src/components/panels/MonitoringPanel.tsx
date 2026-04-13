@@ -1,99 +1,214 @@
-import React, { useState } from "react";
-import { BarChart3, FileEdit, Search, Calendar, Filter, ArrowUpRight, ArrowDownRight, CheckCircle2, AlertCircle } from "lucide-react";
+import React, { useCallback, useEffect, useState } from "react";
+import { BarChart3, FileEdit, Search, Loader2 } from "lucide-react";
 import { cn } from "@/src/lib/utils";
-import { TokenStat, FileChange } from "@/src/types";
+import { TokenStat } from "@/src/types";
 
-export default function MonitoringPanel() {
+type ConvActivity = {
+  id: string;
+  path: string;
+  changes: number;
+  lastModified: string;
+};
+
+type MonitoringPayload = {
+  note: string;
+  summary: {
+    assistant_replies: number;
+    user_messages: number;
+    assistant_output_tokens: number;
+    embeddings_count: number;
+    conversations_count: number;
+  };
+  rows: Array<{
+    id: string;
+    time: string;
+    session: string;
+    type: string;
+    input: number;
+    output: number;
+    hit: number;
+    miss: number;
+    hitRate: number;
+    inference: number;
+    estimated: boolean;
+  }>;
+};
+
+function formatCompact(n: number): string {
+  if (n >= 1_000_000) return `${(n / 1_000_000).toFixed(1)}M`;
+  if (n >= 1000) return `${(n / 1000).toFixed(1)}k`;
+  return String(n);
+}
+
+export default function MonitoringPanel(props: { apiBaseUrl: string }) {
   const [activeTab, setActiveTab] = useState<"tokens" | "files">("tokens");
 
   return (
     <div className="flex flex-col h-full bg-paper text-ink">
-      {/* Tabs */}
       <div className="flex items-center gap-1 p-3 bg-mist border-b border-border-ink">
         <button
+          type="button"
           onClick={() => setActiveTab("tokens")}
           className={cn(
             "flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-bold uppercase tracking-tighter transition-all duration-200",
-            activeTab === "tokens" 
-              ? "bg-ink text-white shadow-sm" 
-              : "text-gray-500 hover:text-ink hover:bg-paper border border-transparent hover:border-border-ink"
+            activeTab === "tokens"
+              ? "bg-ink text-white shadow-sm"
+              : "text-gray-500 hover:text-ink hover:bg-paper border border-transparent hover:border-border-ink",
           )}
         >
           <BarChart3 size={14} />
           Token 统计
         </button>
         <button
+          type="button"
           onClick={() => setActiveTab("files")}
           className={cn(
             "flex items-center gap-2 px-4 py-2 rounded-xl text-[10px] font-bold uppercase tracking-tighter transition-all duration-200",
-            activeTab === "files" 
-              ? "bg-ink text-white shadow-sm" 
-              : "text-gray-500 hover:text-ink hover:bg-paper border border-transparent hover:border-border-ink"
+            activeTab === "files"
+              ? "bg-ink text-white shadow-sm"
+              : "text-gray-500 hover:text-ink hover:bg-paper border border-transparent hover:border-border-ink",
           )}
         >
           <FileEdit size={14} />
-          文件修改
+          会话活动
         </button>
       </div>
 
-      {/* Content Area */}
       <div className="flex-1 overflow-y-auto p-6 space-y-8 scrollbar-thin">
-        {activeTab === "tokens" ? <TokenStats /> : <FileChanges />}
+        {activeTab === "tokens" ? (
+          <TokenStats apiBaseUrl={props.apiBaseUrl} />
+        ) : (
+          <ConversationActivity apiBaseUrl={props.apiBaseUrl} />
+        )}
       </div>
     </div>
   );
 }
 
-function TokenStats() {
-  const [stats, setStats] = useState<TokenStat[]>([
-    { id: "1", time: "09:00:12", session: "s123", type: "流式", input: 120, output: 450, hit: 50, miss: 70, hitRate: 0.42, inference: 300, estimated: false },
-    { id: "2", time: "08:45:30", session: "s124", type: "工具", input: 80, output: 120, hit: 80, miss: 0, hitRate: 1.0, inference: 50, estimated: true },
-    { id: "3", time: "08:30:15", session: "s125", type: "编排", input: 200, output: 600, hit: 100, miss: 100, hitRate: 0.5, inference: 400, estimated: false },
-  ]);
+function TokenStats({ apiBaseUrl }: { apiBaseUrl: string }) {
+  const [stats, setStats] = useState<TokenStat[]>([]);
+  const [summary, setSummary] = useState<MonitoringPayload["summary"] | null>(null);
+  const [note, setNote] = useState("");
+  const [loading, setLoading] = useState(true);
+  const [sessionFilter, setSessionFilter] = useState("");
+
+  const load = useCallback(async () => {
+    setLoading(true);
+    try {
+      const res = await fetch(`${apiBaseUrl}/studio/monitoring?limit=60`);
+      if (!res.ok) return;
+      const j = (await res.json()) as MonitoringPayload;
+      setNote(j.note);
+      setSummary(j.summary);
+      setStats(
+        j.rows.map((r) => ({
+          id: r.id,
+          time: r.time.length > 19 ? r.time.slice(0, 19).replace("T", " ") : r.time,
+          session: r.session,
+          type: r.type,
+          input: r.input,
+          output: r.output,
+          hit: r.hit,
+          miss: r.miss,
+          hitRate: r.hitRate,
+          inference: r.inference,
+          estimated: r.estimated,
+        })),
+      );
+    } catch {
+      setStats([]);
+    } finally {
+      setLoading(false);
+    }
+  }, [apiBaseUrl]);
+
+  useEffect(() => {
+    void load();
+  }, [load]);
+
+  const filtered = sessionFilter.trim()
+    ? stats.filter((r) => r.session.includes(sessionFilter.trim().toLowerCase()))
+    : stats;
+
+  const ratio =
+    summary && summary.assistant_output_tokens + summary.user_messages > 0
+      ? summary.assistant_output_tokens /
+        Math.max(1, summary.assistant_output_tokens + summary.user_messages * 50)
+      : 0;
 
   return (
     <div className="space-y-6">
-      {/* Filters */}
+      {note && (
+        <p className="text-[10px] text-ink/40 leading-relaxed border border-border-ink/40 rounded-xl px-4 py-3 bg-mist/50">
+          {note}
+        </p>
+      )}
+
       <div className="flex items-center gap-4 bg-mist p-4 rounded-2xl border border-border-ink shadow-sm">
-        <div className="flex items-center gap-2 bg-paper border border-border-ink rounded-xl px-3 py-2">
-          <Calendar size={14} className="text-gray-400" />
-          <input type="date" className="bg-transparent border-none focus:ring-0 text-sm p-0 text-ink outline-none" />
-        </div>
         <div className="flex-1 relative">
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input 
-            type="text" 
-            placeholder="会话 ID 搜索..." 
+          <input
+            type="text"
+            value={sessionFilter}
+            onChange={(e) => setSessionFilter(e.target.value)}
+            placeholder="按会话 ID 前缀筛选…"
             className="w-full bg-paper border border-border-ink rounded-xl pl-10 pr-4 py-2 text-sm focus:border-gray-400 transition-all outline-none"
           />
         </div>
-        <button className="px-4 py-2 bg-paper hover:bg-mist border border-border-ink rounded-xl text-[10px] font-bold uppercase tracking-tighter transition-all flex items-center gap-2">
-          <Filter size={14} />
-          筛选
+        <button
+          type="button"
+          onClick={() => void load()}
+          className="px-4 py-2 bg-paper hover:bg-mist border border-border-ink rounded-xl text-[10px] font-bold uppercase tracking-tighter transition-all"
+        >
+          刷新
         </button>
       </div>
 
-      {/* Summary Row */}
-      <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
-        <SummaryCard label="总请求数" value="1,284" icon={<ArrowUpRight size={14} className="text-ink" />} />
-        <SummaryCard label="总 Token (In/Out)" value="452k / 890k" icon={<BarChart3 size={14} className="text-ink" />} />
-        <SummaryCard label="缓存命中/未命中" value="320k / 132k" icon={<CheckCircle2 size={14} className="text-ink" />} />
-        <SummaryCard label="推理 Token" value="120k" icon={<AlertCircle size={14} className="text-ink" />} />
-      </div>
+      {loading ? (
+        <p className="text-sm text-ink/30 inline-flex items-center gap-2">
+          <Loader2 size={14} className="animate-spin" />
+          加载统计…
+        </p>
+      ) : summary ? (
+        <>
+          <div className="grid grid-cols-2 md:grid-cols-4 gap-4">
+            <SummaryCard
+              label="助手回复条数"
+              value={String(summary.assistant_replies)}
+              icon={<BarChart3 size={14} className="text-ink" />}
+            />
+            <SummaryCard
+              label="用户消息条数"
+              value={String(summary.user_messages)}
+              icon={<BarChart3 size={14} className="text-ink" />}
+            />
+            <SummaryCard
+              label="助手 token_count 合计"
+              value={formatCompact(summary.assistant_output_tokens)}
+              icon={<BarChart3 size={14} className="text-ink" />}
+            />
+            <SummaryCard
+              label="向量条数 / 会话数"
+              value={`${summary.embeddings_count} / ${summary.conversations_count}`}
+              icon={<BarChart3 size={14} className="text-ink" />}
+            />
+          </div>
 
-      {/* Cache Percentage Bar */}
-      <div className="bg-mist p-6 rounded-2xl border border-border-ink shadow-sm space-y-4">
-        <div className="flex items-center justify-between">
-          <span className="text-[9px] text-gray-400 uppercase font-bold tracking-widest">当日缓存占比</span>
-          <span className="text-sm font-black text-ink">72.4%</span>
-        </div>
-        <div className="h-2 w-full bg-gray-200 rounded-full overflow-hidden flex">
-          <div className="h-full bg-ink" style={{ width: "72.4%" }} />
-          <div className="h-full bg-gray-300" style={{ width: "27.6%" }} />
-        </div>
-      </div>
+          <div className="bg-mist p-6 rounded-2xl border border-border-ink shadow-sm space-y-4">
+            <div className="flex items-center justify-between">
+              <span className="text-[9px] text-gray-400 uppercase font-bold tracking-widest">
+                粗估：输出 / (输出+用户侧占位)
+              </span>
+              <span className="text-sm font-black text-ink">{(Math.min(0.99, ratio) * 100).toFixed(0)}%</span>
+            </div>
+            <div className="h-2 w-full bg-gray-200 rounded-full overflow-hidden flex">
+              <div className="h-full bg-ink" style={{ width: `${Math.min(100, ratio * 100)}%` }} />
+              <div className="h-full bg-gray-300" style={{ width: `${Math.max(0, 100 - ratio * 100)}%` }} />
+            </div>
+          </div>
+        </>
+      ) : null}
 
-      {/* Table */}
       <div className="bg-mist border border-border-ink rounded-2xl shadow-sm overflow-hidden">
         <div className="overflow-x-auto scrollbar-thin">
           <table className="w-full text-left text-xs">
@@ -102,93 +217,119 @@ function TokenStats() {
                 <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">时间</th>
                 <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">会话</th>
                 <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">类型</th>
-                <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">输入</th>
+                <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">输入(估)</th>
                 <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">输出</th>
-                <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">命中</th>
-                <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">未命中</th>
-                <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">占比</th>
+                <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">缓存</th>
                 <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">推理</th>
-                <th className="px-4 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">估算</th>
               </tr>
             </thead>
             <tbody className="divide-y divide-border-ink">
-              {stats.map((row) => (
+              {filtered.map((row) => (
                 <tr key={row.id} className="hover:bg-paper transition-colors">
                   <td className="px-4 py-4 text-gray-500 font-mono">{row.time}</td>
                   <td className="px-4 py-4 text-ink font-medium">{row.session}</td>
                   <td className="px-4 py-4">
-                    <span className={cn(
-                      "px-2 py-0.5 rounded uppercase text-[9px] font-bold tracking-tighter",
-                      row.type === "流式" ? "bg-ink text-white" :
-                      row.type === "工具" ? "bg-gray-200 text-gray-600" :
-                      "bg-paper border border-border-ink text-gray-500"
-                    )}>
+                    <span className="px-2 py-0.5 rounded uppercase text-[9px] font-bold tracking-tighter bg-ink text-white">
                       {row.type}
                     </span>
                   </td>
-                  <td className="px-4 py-4 text-ink">{row.input}</td>
-                  <td className="px-4 py-4 text-ink">{row.output}</td>
-                  <td className="px-4 py-4 text-ink font-bold">{row.hit}</td>
-                  <td className="px-4 py-4 text-gray-400">{row.miss}</td>
-                  <td className="px-4 py-4 font-mono">{(row.hitRate * 100).toFixed(1)}%</td>
-                  <td className="px-4 py-4 text-ink">{row.inference}</td>
-                  <td className="px-4 py-4">
-                    {row.estimated ? <CheckCircle2 size={14} className="text-ink" /> : "-"}
-                  </td>
+                  <td className="px-4 py-4 text-ink">{row.input || "—"}</td>
+                  <td className="px-4 py-4 text-ink">{row.output || "—"}</td>
+                  <td className="px-4 py-4 text-ink/30">—</td>
+                  <td className="px-4 py-4 text-ink/30">—</td>
                 </tr>
               ))}
             </tbody>
           </table>
+          {filtered.length === 0 && !loading && (
+            <p className="text-center text-sm text-ink/25 py-8">暂无助手消息记录</p>
+          )}
         </div>
       </div>
     </div>
   );
 }
 
-function FileChanges() {
-  const [changes, setChanges] = useState<FileChange[]>([
-    { id: "f1", path: "/src/components/panels/ChatPanel.tsx", changes: 12, lastModified: "2026-03-27 09:00:00" },
-    { id: "f2", path: "/src/lib/utils.ts", changes: 2, lastModified: "2026-03-27 08:30:00" },
-    { id: "f3", path: "/src/types.ts", changes: 5, lastModified: "2026-03-27 08:45:00" },
-  ]);
+function ConversationActivity({ apiBaseUrl }: { apiBaseUrl: string }) {
+  const [rows, setRows] = useState<ConvActivity[]>([]);
+  const [q, setQ] = useState("");
+  const [loading, setLoading] = useState(true);
+
+  useEffect(() => {
+    let cancelled = false;
+    (async () => {
+      try {
+        const res = await fetch(`${apiBaseUrl}/studio/conversations-activity?limit=40`);
+        if (!res.ok) return;
+        const j = (await res.json()) as ConvActivity[];
+        if (!cancelled) setRows(Array.isArray(j) ? j : []);
+      } catch {
+        if (!cancelled) setRows([]);
+      } finally {
+        if (!cancelled) setLoading(false);
+      }
+    })();
+    return () => {
+      cancelled = true;
+    };
+  }, [apiBaseUrl]);
+
+  const filtered = q.trim()
+    ? rows.filter((r) => r.path.toLowerCase().includes(q.trim().toLowerCase()) || r.id.includes(q.trim()))
+    : rows;
 
   return (
     <div className="space-y-6">
       <div className="flex items-center gap-4 bg-mist p-4 rounded-2xl border border-border-ink shadow-sm">
         <div className="flex-1 relative">
           <Search size={14} className="absolute left-3 top-1/2 -translate-y-1/2 text-gray-400" />
-          <input 
-            type="text" 
-            placeholder="路径搜索..." 
+          <input
+            type="text"
+            value={q}
+            onChange={(e) => setQ(e.target.value)}
+            placeholder="标题或会话 ID 搜索…"
             className="w-full bg-paper border border-border-ink rounded-xl pl-10 pr-4 py-2 text-sm focus:border-gray-400 transition-all outline-none"
           />
         </div>
       </div>
 
-      <div className="bg-mist border border-border-ink rounded-2xl shadow-sm overflow-hidden">
-        <table className="w-full text-left text-xs">
-          <thead>
-            <tr className="bg-paper border-b border-border-ink">
-              <th className="px-6 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">文件路径</th>
-              <th className="px-6 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">修改次数</th>
-              <th className="px-6 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">最后修改时间</th>
-            </tr>
-          </thead>
-          <tbody className="divide-y divide-border-ink">
-            {changes.map((row) => (
-              <tr key={row.id} className="hover:bg-paper transition-colors">
-                <td className="px-6 py-4 text-ink font-mono font-medium">{row.path}</td>
-                <td className="px-6 py-4">
-                  <span className="px-3 py-1 bg-ink text-white rounded-lg text-[10px] font-bold uppercase tracking-tighter">
-                    {row.changes} 次
-                  </span>
-                </td>
-                <td className="px-6 py-4 text-gray-500 font-mono">{row.lastModified}</td>
+      {loading ? (
+        <p className="text-sm text-ink/30 inline-flex items-center gap-2">
+          <Loader2 size={14} className="animate-spin" />
+          加载会话…
+        </p>
+      ) : (
+        <div className="bg-mist border border-border-ink rounded-2xl shadow-sm overflow-hidden">
+          <table className="w-full text-left text-xs">
+            <thead>
+              <tr className="bg-paper border-b border-border-ink">
+                <th className="px-6 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">标题 / 预览</th>
+                <th className="px-6 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">消息数</th>
+                <th className="px-6 py-4 text-[9px] text-gray-400 uppercase font-bold tracking-widest">最近更新</th>
               </tr>
-            ))}
-          </tbody>
-        </table>
-      </div>
+            </thead>
+            <tbody className="divide-y divide-border-ink">
+              {filtered.map((row) => (
+                <tr key={row.id} className="hover:bg-paper transition-colors">
+                  <td className="px-6 py-4 text-ink font-medium max-w-md">
+                    <div className="truncate">{row.path}</div>
+                    <div className="text-[9px] font-mono text-ink/25 mt-1">{row.id}</div>
+                  </td>
+                  <td className="px-6 py-4">
+                    <span className="px-3 py-1 bg-ink text-white rounded-lg text-[10px] font-bold uppercase tracking-tighter">
+                      {row.changes}
+                    </span>
+                  </td>
+                  <td className="px-6 py-4 text-gray-500 font-mono">{row.lastModified}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+          {filtered.length === 0 && (
+            <p className="text-center text-sm text-ink/25 py-8">暂无会话</p>
+          )}
+        </div>
+      )}
     </div>
   );
 }

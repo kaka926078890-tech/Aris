@@ -1,3 +1,4 @@
+import './consoleInit.js';
 import { config } from './config.js';
 import { logger } from './logger.js';
 import { getDatabase, closeDatabase } from './infra/database.js';
@@ -38,6 +39,7 @@ async function main() {
     chatService,
     conversationRepo,
     messageRepo,
+    recordRepo,
   });
 
   await server.listen({ port: config.port, host: config.host });
