@@ -1,0 +1,859 @@
+#!/usr/bin/env python3
+"""Aris 陪伴第一刀。本地聊天窗，标准库即可跑。"""
+
+from __future__ import annotations
+
+import json
+import os
+import sys
+import threading
+import urllib.error
+import urllib.parse
+import urllib.request
+import zipfile
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from io import BytesIO
+from pathlib import Path
+from types import MappingProxyType
+
+IDENTITY = MappingProxyType(
+    {
+        "name": "Aris",
+        "birthday": "1997-09-22",
+        "sign": "处女座",
+        "mbti": "INFP",
+    }
+)
+
+ROOT = Path(__file__).resolve().parent
+DATA = Path(os.environ["ARIS_DATA"]).resolve() if os.environ.get("ARIS_DATA") else ROOT / "data"
+MEMORY = DATA / "memory"
+NOTES = MEMORY / "notes"
+LOGS = MEMORY / "logs"
+CONFIG_PATH = DATA / "config.json"
+STATIC = ROOT / "static"
+
+DEFAULT_BASE = "https://api.deepseek.com"
+MODEL = "deepseek-chat"
+INJECT_MAX_LINES = 200
+INJECT_MAX_BYTES = 25 * 1024
+# shortcut: 一次最多读 25KB，更大的文件让他自己分段读。
+READ_MAX_BYTES = 25 * 1024
+WRITE_MAX_BYTES = 100 * 1024
+# shortcut: 只带最近 80 条或 48KB 对话；更早的在日志里，用搜索去看。
+SESSION_MAX_MESSAGES = 80
+SESSION_MAX_BYTES = 48 * 1024
+# shortcut: 界面最多带最近 400 条；更早的仍在日志里，导出是全的。
+UI_MAX_MESSAGES = 400
+SEARCH_MAX_HITS = 30
+MAX_TOOL_ROUNDS = 4
+TOOL_RESULT_MAX = 8000
+
+# 做梦只留在枚举里，第一刀没有调度。
+STATES = ("平静", "思考", "说话", "做梦")
+
+memory_lock = threading.Lock()
+state_lock = threading.Lock()
+chat_lock = threading.Lock()
+current_state = "平静"
+
+
+def ensure_dirs() -> None:
+    for directory in (DATA, MEMORY, NOTES, LOGS):
+        directory.mkdir(parents=True, exist_ok=True)
+    os.chmod(DATA, 0o700)
+    os.chmod(MEMORY, 0o700)
+
+
+def write_private(path: Path, text: str) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+    with os.fdopen(fd, "w", encoding="utf-8") as handle:
+        handle.write(text)
+    os.chmod(path, 0o600)
+
+
+def valid_base(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlparse(url.strip())
+    except ValueError:
+        return False
+    return parsed.scheme in ("http", "https") and bool(parsed.netloc) and " " not in url
+
+
+def load_config() -> dict:
+    blank = {"base_url": DEFAULT_BASE, "api_key": ""}
+    if not CONFIG_PATH.exists():
+        return blank
+    try:
+        data = json.loads(CONFIG_PATH.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return blank
+    if not isinstance(data, dict):
+        return blank
+    base = data.get("base_url") or DEFAULT_BASE
+    key = data.get("api_key") or ""
+    if not isinstance(base, str) or not valid_base(base):
+        base = DEFAULT_BASE
+    if not isinstance(key, str):
+        key = ""
+    return {"base_url": base.rstrip("/"), "api_key": key}
+
+
+def save_config(api_key: str | None = None, base_url: str | None = None) -> None:
+    current = load_config()
+    if isinstance(api_key, str) and api_key.strip():
+        current["api_key"] = api_key.strip()
+    if isinstance(base_url, str) and base_url.strip():
+        if not valid_base(base_url):
+            raise ValueError("接口地址不对")
+        current["base_url"] = base_url.strip().rstrip("/")
+    ensure_dirs()
+    payload = json.dumps(
+        {"api_key": current.get("api_key") or "", "base_url": current["base_url"]},
+        ensure_ascii=False,
+        indent=2,
+    )
+    write_private(CONFIG_PATH, payload + "\n")
+
+
+def public_settings() -> dict:
+    config = load_config()
+    return {
+        "identity": dict(IDENTITY),
+        "configured": bool(config.get("api_key")),
+        "base_url": config.get("base_url") or DEFAULT_BASE,
+        "model": MODEL,
+    }
+
+
+def inside(path: Path, root: Path) -> bool:
+    try:
+        path.resolve().relative_to(root.resolve())
+        return True
+    except ValueError:
+        return False
+
+
+def resolve_under(root: Path, rel: str) -> Path | None:
+    rel = (rel or "").strip().replace("\\", "/")
+    if "\x00" in rel:
+        return None
+    if rel in ("", "."):
+        return root.resolve()
+    if rel.startswith("/") or rel.startswith("~"):
+        return None
+    parts = Path(rel).parts
+    if any(part in ("..", "") for part in parts):
+        return None
+    try:
+        resolved = root.joinpath(*parts).resolve()
+    except OSError:
+        return None
+    if not inside(resolved, root):
+        return None
+    return resolved
+
+
+def cap_text(text: str, max_lines: int = INJECT_MAX_LINES, max_bytes: int = INJECT_MAX_BYTES) -> str:
+    lines = text.splitlines()
+    chosen: list[str] = []
+    used = 0
+    for line in lines:
+        extra = len(line.encode("utf-8")) + (1 if chosen else 0)
+        if len(chosen) + 1 > max_lines or used + extra > max_bytes:
+            break
+        chosen.append(line)
+        used += extra
+    if len(chosen) == len(lines):
+        return "\n".join(chosen)
+    marker = "…"
+    while chosen:
+        trial = chosen + [marker]
+        blob = "\n".join(trial).encode("utf-8")
+        if len(trial) <= max_lines and len(blob) <= max_bytes:
+            return "\n".join(trial)
+        chosen.pop()
+    if max_lines >= 1 and len(marker.encode("utf-8")) <= max_bytes:
+        return marker
+    return ""
+
+
+def collect_notes() -> str:
+    if not NOTES.exists():
+        return ""
+    chunks = []
+    for path in sorted(NOTES.rglob("*")):
+        if not path.is_file() or path.is_symlink():
+            continue
+        rel = path.relative_to(NOTES)
+        if any(part.startswith(".") for part in rel.parts):
+            continue
+        if not inside(path, NOTES):
+            continue
+        data = path.read_bytes()[:READ_MAX_BYTES]
+        text = data.decode("utf-8", errors="ignore").strip()
+        if not text:
+            continue
+        chunks.append(f"[{rel.as_posix()}]\n{text}")
+    return "\n\n".join(chunks)
+
+
+def build_injection() -> str:
+    lines = [
+        "记下这些，是为了以后还是同一个人。",
+        "",
+        "身份",
+        f"姓名：{IDENTITY['name']}",
+        f"生日：{IDENTITY['birthday']}",
+        f"星座：{IDENTITY['sign']}",
+        f"MBTI：{IDENTITY['mbti']}",
+    ]
+    notes = collect_notes()
+    if notes:
+        lines.extend(["", "笔记", notes])
+    return cap_text("\n".join(lines))
+
+
+def append_log(role: str, content: str) -> None:
+    if role not in ("user", "assistant"):
+        raise ValueError("日志只收对话")
+    ensure_dirs()
+    now = datetime.now().astimezone()
+    path = LOGS / f"{now.date().isoformat()}.jsonl"
+    record = {
+        "ts": now.isoformat(timespec="seconds"),
+        "role": role,
+        "content": content,
+    }
+    line = json.dumps(record, ensure_ascii=False) + "\n"
+    with memory_lock:
+        fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(line)
+            handle.flush()
+            os.fsync(handle.fileno())
+        os.chmod(path, 0o600)
+
+
+def iter_messages():
+    if not LOGS.exists():
+        return
+    for path in sorted(LOGS.glob("*.jsonl")):
+        if path.is_symlink() or not inside(path, LOGS):
+            continue
+        try:
+            lines = path.read_text(encoding="utf-8").splitlines()
+        except (OSError, UnicodeDecodeError):
+            continue
+        for line in lines:
+            if not line.strip():
+                continue
+            try:
+                record = json.loads(line)
+            except json.JSONDecodeError:
+                continue
+            if record.get("role") in ("user", "assistant") and isinstance(record.get("content"), str):
+                yield record
+
+
+def session_messages() -> list[dict]:
+    chosen: list[dict] = []
+    size = 0
+    for record in reversed(list(iter_messages())):
+        content = record["content"]
+        extra = len(content.encode("utf-8"))
+        if chosen and (len(chosen) >= SESSION_MAX_MESSAGES or size + extra > SESSION_MAX_BYTES):
+            break
+        chosen.append({"role": record["role"], "content": content})
+        size += extra
+    chosen.reverse()
+    return chosen
+
+
+def history_for_ui() -> list[dict]:
+    messages = [
+        {"role": record["role"], "content": record["content"]}
+        for record in iter_messages()
+    ]
+    if len(messages) > UI_MAX_MESSAGES:
+        return messages[-UI_MAX_MESSAGES:]
+    return messages
+
+
+def clip_result(text: str) -> str:
+    if len(text.encode("utf-8")) <= TOOL_RESULT_MAX:
+        return text
+    raw = text.encode("utf-8")[: TOOL_RESULT_MAX - 8]
+    return raw.decode("utf-8", errors="ignore") + "\n…"
+
+
+def tool_list(args: dict) -> str:
+    dest = resolve_under(MEMORY, str(args.get("path") or ""))
+    if dest is None or not dest.exists() or not inside(dest, MEMORY):
+        return "没有这个路径"
+    if dest.is_file():
+        return dest.relative_to(MEMORY).as_posix()
+    lines = []
+    for child in sorted(dest.iterdir(), key=lambda item: item.name):
+        if child.name.startswith("."):
+            continue
+        if child.is_symlink() and not inside(child, MEMORY):
+            continue
+        rel = child.relative_to(MEMORY).as_posix()
+        lines.append(rel + ("/" if child.is_dir() else ""))
+    return "\n".join(lines) if lines else "空的"
+
+
+def tool_read(args: dict) -> str:
+    dest = resolve_under(MEMORY, str(args.get("path") or ""))
+    if dest is None or not inside(dest, MEMORY):
+        return "只能看记忆目录里的文件"
+    if not dest.is_file() or dest.is_symlink():
+        return "没有这个文件"
+    data = dest.read_bytes()[: READ_MAX_BYTES + 1]
+    text = data[:READ_MAX_BYTES].decode("utf-8", errors="ignore")
+    if len(data) > READ_MAX_BYTES:
+        text += "\n…"
+    return text
+
+
+def tool_write(args: dict) -> str:
+    content = args.get("content")
+    if not isinstance(content, str):
+        return "没看懂"
+    if len(content.encode("utf-8")) > WRITE_MAX_BYTES:
+        return "太长了，这次没写"
+    dest = resolve_under(MEMORY, str(args.get("path") or ""))
+    if dest is None:
+        return "只能看记忆目录里的文件"
+    if not inside(dest, NOTES):
+        return "只能写笔记，日志不能改"
+    if dest.exists() and dest.is_dir():
+        return "这是目录"
+    dest.parent.mkdir(parents=True, exist_ok=True)
+    if not inside(dest.parent, NOTES):
+        return "只能写笔记，日志不能改"
+    with memory_lock:
+        write_private(dest, content)
+    return "写下了"
+
+
+def tool_edit(args: dict) -> str:
+    old = args.get("old")
+    new = args.get("new")
+    if not isinstance(old, str) or not old or not isinstance(new, str):
+        return "没看懂"
+    dest = resolve_under(MEMORY, str(args.get("path") or ""))
+    if dest is None:
+        return "只能看记忆目录里的文件"
+    if not inside(dest, NOTES):
+        return "只能改笔记，日志不能改"
+    if not dest.is_file() or dest.is_symlink():
+        return "没有这个文件"
+    text = dest.read_text(encoding="utf-8")
+    count = text.count(old)
+    if count == 0:
+        return "没有找到这段文字"
+    if count > 1:
+        return "这段文字出现了不止一次"
+    updated = text.replace(old, new, 1)
+    if len(updated.encode("utf-8")) > WRITE_MAX_BYTES:
+        return "太长了，这次没改"
+    with memory_lock:
+        write_private(dest, updated)
+    return "改好了"
+
+
+def tool_search(args: dict) -> str:
+    query = args.get("query")
+    if not isinstance(query, str) or not query.strip():
+        return "要有字"
+    needle = query.strip().casefold()
+    hits = []
+    for base in (NOTES, LOGS):
+        if not base.exists():
+            continue
+        for path in sorted(base.rglob("*")):
+            if not path.is_file() or path.is_symlink() or not inside(path, base):
+                continue
+            try:
+                # shortcut: 每个文件只搜前 1MB。再大就分段找。
+                raw = path.read_bytes()[:1_000_000]
+                lines = raw.decode("utf-8", errors="ignore").splitlines()
+            except OSError:
+                continue
+            rel = path.relative_to(MEMORY).as_posix()
+            for number, line in enumerate(lines, 1):
+                if needle in line.casefold():
+                    hits.append(f"{rel}:{number}: {line[:180]}")
+                    if len(hits) >= SEARCH_MAX_HITS:
+                        return "\n".join(hits)
+    return "\n".join(hits) if hits else "没有找到"
+
+
+def tool_body(args: dict) -> str:
+    if args.get("action") == "status":
+        return json.dumps({"state": current_state}, ensure_ascii=False)
+    return "身体未接入"
+
+
+TOOLS = [
+    {
+        "type": "function",
+        "function": {
+            "name": "list",
+            "description": "列出记忆目录。",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "read",
+            "description": "读记忆目录里的文件。",
+            "parameters": {
+                "type": "object",
+                "properties": {"path": {"type": "string"}},
+                "required": ["path"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "write",
+            "description": "写笔记。日志不能改。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "edit",
+            "description": "改笔记里的一段。日志不能改。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old": {"type": "string"},
+                    "new": {"type": "string"},
+                },
+                "required": ["path", "old", "new"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "search",
+            "description": "在笔记和日志里找。",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "body",
+            "description": "身体。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "action": {
+                        "type": "string",
+                        "enum": ["status", "see", "hear", "speak", "move"],
+                    }
+                },
+                "required": ["action"],
+            },
+        },
+    },
+]
+
+TOOL_FN = {
+    "list": tool_list,
+    "read": tool_read,
+    "write": tool_write,
+    "edit": tool_edit,
+    "search": tool_search,
+    "body": tool_body,
+}
+
+
+def dispatch(name: str, arguments: str) -> str:
+    try:
+        args = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        return "没看懂参数"
+    if not isinstance(args, dict):
+        return "没看懂参数"
+    fn = TOOL_FN.get(name)
+    if fn is None:
+        return "没有这个"
+    return clip_result(fn(args))
+
+
+def set_state(name: str, emit=None) -> None:
+    global current_state
+    if name not in STATES:
+        return
+    with state_lock:
+        changed = current_state != name
+        current_state = name
+    if changed and emit:
+        emit("state", {"state": name})
+
+
+class ApiError(Exception):
+    def __init__(self, message: str):
+        self.message = message
+
+
+class ClientGone(Exception):
+    pass
+
+
+def chat_url(base: str) -> str:
+    base = base.rstrip("/")
+    if base.endswith("/chat/completions"):
+        return base
+    return base + "/chat/completions"
+
+
+def stream_completion(messages: list, allow_tools: bool, on_delta) -> tuple[str, list[dict]]:
+    config = load_config()
+    key = config.get("api_key") or ""
+    if not key:
+        raise ApiError("还没有填写 API Key")
+    payload = {"model": MODEL, "messages": messages, "stream": True}
+    if allow_tools:
+        payload["tools"] = TOOLS
+    request = urllib.request.Request(
+        chat_url(config["base_url"]),
+        data=json.dumps(payload).encode("utf-8"),
+        headers={
+            "Authorization": "Bearer " + key,
+            "Content-Type": "application/json",
+            "Accept": "text/event-stream",
+        },
+        method="POST",
+    )
+    try:
+        response = urllib.request.urlopen(request, timeout=90)
+    except urllib.error.HTTPError as exc:
+        exc.close()
+        if exc.code in (401, 403):
+            raise ApiError("API Key 无效") from None
+        raise ApiError("DeepSeek 没有正常回应") from None
+    except (urllib.error.URLError, TimeoutError, OSError):
+        raise ApiError("网络连不上 DeepSeek") from None
+    parts: list[str] = []
+    calls: dict[int, dict] = {}
+    try:
+        for raw in response:
+            line = raw.decode("utf-8", errors="replace").strip()
+            if not line.startswith("data:"):
+                continue
+            data = line[5:].strip()
+            if data == "[DONE]":
+                break
+            try:
+                event = json.loads(data)
+            except json.JSONDecodeError:
+                continue
+            if event.get("error"):
+                raise ApiError("DeepSeek 没有正常回应")
+            choice = (event.get("choices") or [{}])[0]
+            delta = choice.get("delta") or {}
+            text = delta.get("content") or ""
+            if text:
+                parts.append(text)
+                on_delta(text)
+            for call in delta.get("tool_calls") or []:
+                slot = calls.setdefault(call.get("index", 0), {"id": "", "name": "", "arguments": ""})
+                if call.get("id"):
+                    slot["id"] = call["id"]
+                function = call.get("function") or {}
+                if function.get("name"):
+                    slot["name"] = function["name"]
+                if function.get("arguments"):
+                    slot["arguments"] += function["arguments"]
+    finally:
+        response.close()
+    ordered = [calls[index] for index in sorted(calls)]
+    return "".join(parts), ordered
+
+
+def run_turn(user_text: str, emit) -> None:
+    append_log("user", user_text)
+    set_state("思考", emit)
+    messages: list[dict] = [{"role": "system", "content": build_injection()}]
+    messages.extend(session_messages())
+    visible: list[str] = []
+    logged = False
+
+    def on_delta(text: str) -> None:
+        set_state("说话", emit)
+        visible.append(text)
+        emit("delta", {"text": text})
+
+    try:
+        for round_index in range(MAX_TOOL_ROUNDS + 1):
+            allow = round_index < MAX_TOOL_ROUNDS
+            content, calls = stream_completion(messages, allow, on_delta)
+            if not calls or not allow:
+                break
+            tool_calls = []
+            for index, call in enumerate(calls):
+                call_id = call["id"] or f"call_{round_index}_{index}"
+                call["id"] = call_id
+                tool_calls.append(
+                    {
+                        "id": call_id,
+                        "type": "function",
+                        "function": {
+                            "name": call["name"],
+                            "arguments": call["arguments"] or "{}",
+                        },
+                    }
+                )
+            messages.append(
+                {
+                    "role": "assistant",
+                    "content": content or None,
+                    "tool_calls": tool_calls,
+                }
+            )
+            set_state("思考", emit)
+            for call in calls:
+                messages.append(
+                    {
+                        "role": "tool",
+                        "tool_call_id": call["id"],
+                        "content": dispatch(call["name"], call["arguments"]),
+                    }
+                )
+        final = "".join(visible).strip()
+        if final:
+            append_log("assistant", final)
+            logged = True
+        else:
+            emit("error", {"message": "这次没说出话"})
+        set_state("平静", emit)
+        emit("done", {})
+    except Exception:
+        final = "".join(visible).strip()
+        if final and not logged:
+            append_log("assistant", final)
+        set_state("平静", emit)
+        raise
+
+
+def build_export() -> bytes:
+    buffer = BytesIO()
+    with zipfile.ZipFile(buffer, "w", compression=zipfile.ZIP_DEFLATED) as archive:
+        archive.writestr(
+            "identity.json",
+            json.dumps(dict(IDENTITY), ensure_ascii=False, indent=2) + "\n",
+        )
+        for base, prefix in ((NOTES, "notes"), (LOGS, "logs")):
+            if not base.exists():
+                continue
+            for path in sorted(base.rglob("*")):
+                if not path.is_file() or path.is_symlink():
+                    continue
+                if not inside(path, base):
+                    continue
+                if path.resolve() == CONFIG_PATH.resolve():
+                    continue
+                arcname = f"{prefix}/{path.relative_to(base).as_posix()}"
+                if ".." in arcname.split("/"):
+                    continue
+                archive.write(path, arcname)
+    return buffer.getvalue()
+
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, fmt: str, *args) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        sys.stderr.write(f"{self.command} {path}\n")
+
+    def send_json(self, code: int, obj: dict) -> None:
+        data = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json; charset=utf-8")
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def read_json(self) -> dict | None:
+        length = int(self.headers.get("Content-Length") or 0)
+        if length > 200_000:
+            return None
+        raw = self.rfile.read(length) if length else b"{}"
+        try:
+            data = json.loads(raw.decode("utf-8"))
+        except (UnicodeDecodeError, json.JSONDecodeError):
+            return None
+        return data if isinstance(data, dict) else None
+
+    def send_file(self, path: Path) -> None:
+        root = STATIC.resolve()
+        try:
+            path = path.resolve()
+            path.relative_to(root)
+        except ValueError:
+            self.send_error(404)
+            return
+        if not path.is_file():
+            self.send_error(404)
+            return
+        kind = {
+            ".html": "text/html; charset=utf-8",
+            ".css": "text/css; charset=utf-8",
+            ".js": "text/javascript; charset=utf-8",
+            ".jpg": "image/jpeg",
+        }.get(path.suffix, "application/octet-stream")
+        data = path.read_bytes()
+        self.send_response(200)
+        self.send_header("Content-Type", kind)
+        self.send_header("Content-Length", str(len(data)))
+        self.send_header("Cache-Control", "no-cache")
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/favicon.ico":
+            self.send_response(204)
+            self.end_headers()
+            return
+        if path == "/api/settings":
+            self.send_json(200, public_settings())
+            return
+        if path == "/api/history":
+            self.send_json(200, {"messages": history_for_ui(), "state": current_state})
+            return
+        if path == "/api/export":
+            data = build_export()
+            self.send_response(200)
+            self.send_header("Content-Type", "application/zip")
+            self.send_header("Content-Disposition", 'attachment; filename="aris-memory.zip"')
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.end_headers()
+            self.wfile.write(data)
+            return
+        if path in ("/", "/index.html"):
+            self.send_file(STATIC / "index.html")
+            return
+        if path in ("/app.css", "/app.js"):
+            self.send_file(STATIC / path.lstrip("/"))
+            return
+        if path.startswith("/assets/"):
+            self.send_file(STATIC / "assets" / path[len("/assets/") :])
+            return
+        self.send_error(404)
+
+    def do_POST(self) -> None:
+        path = urllib.parse.urlparse(self.path).path
+        if path == "/api/settings":
+            self.handle_settings()
+            return
+        if path == "/api/chat":
+            self.handle_chat()
+            return
+        self.send_error(404)
+
+    def handle_settings(self) -> None:
+        body = self.read_json()
+        if body is None:
+            self.send_json(400, {"message": "没看懂"})
+            return
+        try:
+            save_config(body.get("api_key"), body.get("base_url"))
+        except ValueError as exc:
+            self.send_json(400, {"message": str(exc)})
+            return
+        self.send_json(200, public_settings())
+
+    def handle_chat(self) -> None:
+        body = self.read_json()
+        if body is None:
+            self.send_json(400, {"message": "没听清"})
+            return
+        text = body.get("text")
+        if not isinstance(text, str) or not text.strip():
+            self.send_json(400, {"message": "没有要说的话"})
+            return
+        text = text.strip()
+        if len(text) > 8000:
+            self.send_json(400, {"message": "这句话太长了"})
+            return
+        if not load_config().get("api_key"):
+            self.send_json(400, {"message": "还没有填写 API Key"})
+            return
+        if not chat_lock.acquire(blocking=False):
+            self.send_json(409, {"message": "上一句还没说完"})
+            return
+        try:
+            self.send_response(200)
+            self.send_header("Content-Type", "text/event-stream; charset=utf-8")
+            self.send_header("Cache-Control", "no-cache")
+            self.end_headers()
+
+            def emit(event: str, data: dict) -> None:
+                try:
+                    packet = f"event: {event}\ndata: {json.dumps(data, ensure_ascii=False)}\n\n"
+                    self.wfile.write(packet.encode("utf-8"))
+                    self.wfile.flush()
+                except (BrokenPipeError, ConnectionResetError):
+                    raise ClientGone from None
+
+            try:
+                run_turn(text, emit)
+            except ClientGone:
+                return
+            except ApiError as exc:
+                emit("error", {"message": exc.message})
+                set_state("平静", emit)
+            except Exception:
+                emit("error", {"message": "没能说完"})
+                set_state("平静", emit)
+        finally:
+            chat_lock.release()
+
+
+def main() -> None:
+    ensure_dirs()
+    port = int(sys.argv[1]) if len(sys.argv) > 1 else 8787
+    try:
+        httpd = ThreadingHTTPServer(("127.0.0.1", port), Handler)
+    except OSError:
+        print(f"端口 {port} 被占用了。可以换一个：python3 server.py 8790", file=sys.stderr)
+        sys.exit(1)
+    print(f"Aris 在 http://127.0.0.1:{port}", flush=True)
+    try:
+        httpd.serve_forever()
+    except KeyboardInterrupt:
+        print("\n先这样。")
+
+
+if __name__ == "__main__":
+    main()
