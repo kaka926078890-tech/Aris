@@ -1,21 +1,23 @@
 #!/usr/bin/env python3
-"""Aris 陪伴第一刀。本地聊天窗，标准库即可跑。"""
+"""Aris 陪伴。本地聊天窗，标准库即可跑。"""
 
 from __future__ import annotations
 
 import json
 import os
+import re
 import sys
 import threading
 import urllib.error
 import urllib.parse
 import urllib.request
 import zipfile
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
 from types import MappingProxyType
+from zoneinfo import ZoneInfo
 
 IDENTITY = MappingProxyType(
     {
@@ -41,21 +43,28 @@ INJECT_MAX_BYTES = 25 * 1024
 # shortcut: 一次最多读 25KB，更大的文件让他自己分段读。
 READ_MAX_BYTES = 25 * 1024
 WRITE_MAX_BYTES = 100 * 1024
-# shortcut: 只带最近 80 条或 48KB 对话；更早的在日志里，用搜索去看。
+# 窗口只留最近 80 条或 48KB。再早的收成笔记，并告诉他去日志里搜。
 SESSION_MAX_MESSAGES = 80
 SESSION_MAX_BYTES = 48 * 1024
+SESSION_GAP = timedelta(minutes=30)
+DREAM_INTERVAL = timedelta(hours=24)
+DREAM_MIN_SESSIONS = 5
+SHANGHAI = ZoneInfo("Asia/Shanghai")
+DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
+TOO_LONG_MESSAGE = "这句话太长，窗口收过一次还是放不下。"
 # shortcut: 界面最多带最近 400 条；更早的仍在日志里，导出是全的。
 UI_MAX_MESSAGES = 400
 SEARCH_MAX_HITS = 30
 MAX_TOOL_ROUNDS = 4
 TOOL_RESULT_MAX = 8000
 
-# 做梦只留在枚举里，第一刀没有调度。
 STATES = ("平静", "思考", "说话", "做梦")
 
 memory_lock = threading.Lock()
 state_lock = threading.Lock()
 chat_lock = threading.Lock()
+dream_lock = threading.Lock()
+dream_cancel = threading.Event()
 current_state = "平静"
 
 
@@ -156,6 +165,98 @@ def resolve_under(root: Path, rel: str) -> Path | None:
     return resolved
 
 
+def now_sh() -> datetime:
+    return datetime.now(SHANGHAI)
+
+
+def parse_ts(value) -> datetime | None:
+    if not isinstance(value, str) or not value:
+        return None
+    try:
+        parsed = datetime.fromisoformat(value)
+    except ValueError:
+        return None
+    if parsed.tzinfo is None:
+        parsed = parsed.replace(tzinfo=SHANGHAI)
+    return parsed.astimezone(SHANGHAI)
+
+
+def today_text(now: datetime | None = None) -> str:
+    return (now or now_sh()).astimezone(SHANGHAI).date().isoformat()
+
+
+def known_days(now: datetime | None = None) -> set[str]:
+    days = {today_text(now), IDENTITY["birthday"]}
+    if LOGS.exists():
+        for path in LOGS.glob("*.jsonl"):
+            if DATE_RE.fullmatch(path.stem):
+                days.add(path.stem)
+    return days
+
+
+def format_gap(delta: timedelta | None) -> str:
+    if delta is None:
+        return "还没有"
+    seconds = max(0, int(delta.total_seconds()))
+    if seconds < 60:
+        return "不到 1 分钟"
+    minutes = seconds // 60
+    if minutes < 60:
+        return f"{minutes} 分钟"
+    hours, minutes = divmod(minutes, 60)
+    if hours < 48:
+        if minutes:
+            return f"{hours} 小时 {minutes} 分钟"
+        return f"{hours} 小时"
+    days, hours = divmod(hours, 24)
+    if hours:
+        return f"{days} 天 {hours} 小时"
+    return f"{days} 天"
+
+
+def gap_since(records: list[dict], now: datetime) -> str:
+    last = None
+    for record in records:
+        stamp = parse_ts(record.get("ts"))
+        if stamp is not None and stamp <= now:
+            last = stamp
+    if last is None:
+        return "还没有"
+    return format_gap(now - last)
+
+
+def dated_rel(rel: str, today: str | None = None) -> str:
+    today = today or today_text()
+    allowed = known_days()
+    parts = rel.replace("\\", "/").split("/")
+    match = DATE_RE.match(parts[-1])
+    if match and match.group(0) not in allowed:
+        parts[-1] = today + parts[-1][match.end() :]
+    return "/".join(parts)
+
+
+def stamp_content(content: str, today: str | None = None) -> str:
+    today = today or today_text()
+    allowed = known_days()
+    newline = content.endswith("\n")
+    lines = content.splitlines()
+    if lines and DATE_RE.search(lines[0]):
+        lines[0] = DATE_RE.sub(
+            lambda found: found.group(0) if found.group(0) in allowed else today,
+            lines[0],
+            count=1,
+        )
+    body = "\n".join(lines)
+    if newline and body:
+        body += "\n"
+    header = f"日期：{today}"
+    if body.startswith(header):
+        return body
+    if not body:
+        return header + "\n"
+    return header + "\n" + body
+
+
 def cap_text(text: str, max_lines: int = INJECT_MAX_LINES, max_bytes: int = INJECT_MAX_BYTES) -> str:
     lines = text.splitlines()
     chosen: list[str] = []
@@ -180,29 +281,71 @@ def cap_text(text: str, max_lines: int = INJECT_MAX_LINES, max_bytes: int = INJE
     return ""
 
 
-def collect_notes() -> str:
+def note_files() -> list[Path]:
     if not NOTES.exists():
-        return ""
-    chunks = []
-    for path in sorted(NOTES.rglob("*")):
-        if not path.is_file() or path.is_symlink():
+        return []
+    found = []
+    for path in NOTES.rglob("*"):
+        if not path.is_file() or path.is_symlink() or path.name == "index.md":
             continue
-        rel = path.relative_to(NOTES)
-        if any(part.startswith(".") for part in rel.parts):
+        relative = path.relative_to(NOTES)
+        if any(part.startswith(".") for part in relative.parts):
             continue
         if not inside(path, NOTES):
             continue
-        data = path.read_bytes()[:READ_MAX_BYTES]
-        text = data.decode("utf-8", errors="ignore").strip()
-        if not text:
+        found.append(path)
+    found.sort(key=lambda item: item.stat().st_mtime, reverse=True)
+    return found
+
+
+def snippet_of(path: Path) -> str:
+    try:
+        text = path.read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return ""
+    allowed = known_days()
+    for line in text.splitlines():
+        cleaned = line.strip().lstrip("#").strip()
+        if not cleaned or cleaned.startswith("日期："):
             continue
-        chunks.append(f"[{rel.as_posix()}]\n{text}")
-    return "\n\n".join(chunks)
+        if cleaned.startswith(("时段：", "条数：", "更早的")):
+            continue
+        dated = DATE_RE.match(cleaned)
+        if dated and dated.group(0) not in allowed:
+            continue
+        return cleaned[:80]
+    return ""
 
 
-def build_injection() -> str:
+def note_index_lines() -> list[str]:
+    lines = []
+    for path in note_files():
+        snippet = snippet_of(path)
+        if not snippet:
+            continue
+        day = datetime.fromtimestamp(path.stat().st_mtime, SHANGHAI).strftime("%Y-%m-%d")
+        relative = "notes/" + path.relative_to(NOTES).as_posix()
+        lines.append(f"- {day} {relative}：{snippet}")
+    return lines
+
+
+def build_injection(now: datetime | None = None, gap: str | None = None, earlier: bool | None = None) -> str:
+    now = now or now_sh()
+    records = all_records()
+    if gap is None:
+        gap = gap_since(records, now)
+    window, overflow = fit_window(records)
+    if overflow:
+        write_overflow_notes(overflow)
+    if earlier is None:
+        earlier = bool(overflow)
     lines = [
         "记下这些，是为了以后还是同一个人。",
+        "",
+        "现在",
+        f"{now.astimezone(SHANGHAI).strftime('%Y-%m-%d %H:%M')} Asia/Shanghai",
+        f"距上一句：{gap}",
+        "日期以这一行为准。",
         "",
         "身份",
         f"姓名：{IDENTITY['name']}",
@@ -210,9 +353,11 @@ def build_injection() -> str:
         f"星座：{IDENTITY['sign']}",
         f"MBTI：{IDENTITY['mbti']}",
     ]
-    notes = collect_notes()
-    if notes:
-        lines.extend(["", "笔记", notes])
+    if earlier:
+        lines.extend(["", "更早的在日志里，可以搜。"])
+    index = note_index_lines()
+    if index:
+        lines.extend(["", "笔记", *index])
     return cap_text("\n".join(lines))
 
 
@@ -220,7 +365,7 @@ def append_log(role: str, content: str) -> None:
     if role not in ("user", "assistant"):
         raise ValueError("日志只收对话")
     ensure_dirs()
-    now = datetime.now().astimezone()
+    now = now_sh()
     path = LOGS / f"{now.date().isoformat()}.jsonl"
     record = {
         "ts": now.isoformat(timespec="seconds"),
@@ -258,18 +403,96 @@ def iter_messages():
                 yield record
 
 
-def session_messages() -> list[dict]:
+def all_records() -> list[dict]:
+    return list(iter_messages())
+
+
+def split_sessions(records: list[dict]) -> list[list[dict]]:
+    sessions: list[list[dict]] = []
+    current: list[dict] = []
+    previous = None
+    for record in records:
+        stamp = parse_ts(record.get("ts"))
+        if stamp is not None and previous is not None and current and stamp - previous > SESSION_GAP:
+            sessions.append(current)
+            current = []
+        current.append(record)
+        if stamp is not None:
+            previous = stamp
+    if current:
+        sessions.append(current)
+    return sessions
+
+
+def fit_window(records: list[dict]) -> tuple[list[dict], list[dict]]:
     chosen: list[dict] = []
     size = 0
-    for record in reversed(list(iter_messages())):
-        content = record["content"]
-        extra = len(content.encode("utf-8"))
+    for record in reversed(records):
+        extra = len(record.get("content", "").encode("utf-8"))
         if chosen and (len(chosen) >= SESSION_MAX_MESSAGES or size + extra > SESSION_MAX_BYTES):
             break
-        chosen.append({"role": record["role"], "content": content})
+        chosen.append(record)
         size += extra
     chosen.reverse()
-    return chosen
+    overflow = records[: len(records) - len(chosen)]
+    return chosen, overflow
+
+
+def session_note_path(session: list[dict]) -> Path:
+    stamp = parse_ts(session[0].get("ts")) or now_sh()
+    name = stamp.strftime("%Y-%m-%dT%H%M%S") + ".md"
+    return NOTES / "sessions" / name
+
+
+def render_session_note(session: list[dict]) -> str:
+    source = sum(len(record.get("content", "").encode("utf-8")) for record in session)
+    if source <= 0:
+        return ""
+    start = parse_ts(session[0].get("ts")) or now_sh()
+    end = parse_ts(session[-1].get("ts")) or start
+    lines = [
+        f"日期：{start.date().isoformat()}",
+        f"时段：{start.strftime('%H:%M')}–{end.strftime('%H:%M')}",
+        f"条数：{len(session)}",
+        "更早的原文在日志里，可以搜。",
+    ]
+    for record in session:
+        stamp = parse_ts(record.get("ts")) or start
+        who = "用户" if record.get("role") == "user" else "Aris"
+        text = " ".join(record.get("content", "").split())
+        lines.append(f"- {stamp.strftime('%H:%M')} {who}：{text[:60]}")
+        if len("\n".join(lines).encode("utf-8")) > source:
+            lines.pop()
+            break
+    text = "\n".join(lines).strip() + "\n"
+    if len(text.encode("utf-8")) > source:
+        text = f"日期：{start.date().isoformat()} {start.strftime('%H:%M')}–{end.strftime('%H:%M')} {len(session)}条\n"
+    if len(text.encode("utf-8")) > source:
+        return ""
+    return text
+
+
+def write_overflow_notes(overflow: list[dict]) -> None:
+    for session in split_sessions(overflow):
+        text = render_session_note(session)
+        if not text:
+            continue
+        path = session_note_path(session)
+        with memory_lock:
+            if path.exists():
+                try:
+                    if path.read_text(encoding="utf-8") == text:
+                        continue
+                except (OSError, UnicodeDecodeError):
+                    pass
+            write_private(path, text)
+
+
+def session_messages() -> list[dict]:
+    window, overflow = fit_window(all_records())
+    if overflow:
+        write_overflow_notes(overflow)
+    return [{"role": record["role"], "content": record["content"]} for record in window]
 
 
 def history_for_ui() -> list[dict]:
@@ -325,7 +548,8 @@ def tool_write(args: dict) -> str:
         return "没看懂"
     if len(content.encode("utf-8")) > WRITE_MAX_BYTES:
         return "太长了，这次没写"
-    dest = resolve_under(MEMORY, str(args.get("path") or ""))
+    content = stamp_content(content)
+    dest = resolve_under(MEMORY, dated_rel(str(args.get("path") or "")))
     if dest is None:
         return "只能看记忆目录里的文件"
     if not inside(dest, NOTES):
@@ -508,20 +732,28 @@ def dispatch(name: str, arguments: str) -> str:
     return clip_result(fn(args))
 
 
-def set_state(name: str, emit=None) -> None:
+def set_state(name: str, emit=None, only_from: str | None = None) -> bool:
     global current_state
     if name not in STATES:
-        return
+        return False
     with state_lock:
+        if only_from is not None and current_state != only_from:
+            return False
         changed = current_state != name
         current_state = name
     if changed and emit:
         emit("state", {"state": name})
+    return True
 
 
 class ApiError(Exception):
     def __init__(self, message: str):
         self.message = message
+
+
+class ContextTooLong(ApiError):
+    def __init__(self):
+        super().__init__(TOO_LONG_MESSAGE)
 
 
 class ClientGone(Exception):
@@ -533,6 +765,11 @@ def chat_url(base: str) -> str:
     if base.endswith("/chat/completions"):
         return base
     return base + "/chat/completions"
+
+
+def too_long_text(detail: str) -> bool:
+    folded = detail.casefold()
+    return any(token in folded for token in ("context", "too long", "maximum", "token", "length"))
 
 
 def stream_completion(messages: list, allow_tools: bool, on_delta) -> tuple[str, list[dict]]:
@@ -556,9 +793,16 @@ def stream_completion(messages: list, allow_tools: bool, on_delta) -> tuple[str,
     try:
         response = urllib.request.urlopen(request, timeout=90)
     except urllib.error.HTTPError as exc:
+        detail = ""
+        try:
+            detail = exc.read().decode("utf-8", errors="ignore")[:800]
+        except OSError:
+            detail = ""
         exc.close()
         if exc.code in (401, 403):
             raise ApiError("API Key 无效") from None
+        if exc.code in (400, 413) and too_long_text(detail):
+            raise ContextTooLong from None
         raise ApiError("DeepSeek 没有正常回应") from None
     except (urllib.error.URLError, TimeoutError, OSError):
         raise ApiError("网络连不上 DeepSeek") from None
@@ -577,6 +821,8 @@ def stream_completion(messages: list, allow_tools: bool, on_delta) -> tuple[str,
             except json.JSONDecodeError:
                 continue
             if event.get("error"):
+                if not parts and too_long_text(json.dumps(event["error"], ensure_ascii=False)):
+                    raise ContextTooLong
                 raise ApiError("DeepSeek 没有正常回应")
             choice = (event.get("choices") or [{}])[0]
             delta = choice.get("delta") or {}
@@ -599,11 +845,27 @@ def stream_completion(messages: list, allow_tools: bool, on_delta) -> tuple[str,
     return "".join(parts), ordered
 
 
-def run_turn(user_text: str, emit) -> None:
-    append_log("user", user_text)
-    set_state("思考", emit)
-    messages: list[dict] = [{"role": "system", "content": build_injection()}]
-    messages.extend(session_messages())
+def shrink_messages(messages: list[dict]) -> list[dict] | None:
+    if len(messages) > 3:
+        rest = messages[1:]
+        keep = rest[len(rest) // 2 :]
+        if keep and len(keep) < len(rest):
+            return [messages[0], *keep]
+    changed = False
+    shrunk = []
+    for message in messages:
+        content = message.get("content")
+        if isinstance(content, str) and len(content) > 80:
+            copied = dict(message)
+            copied["content"] = content[: len(content) // 2]
+            shrunk.append(copied)
+            changed = True
+        else:
+            shrunk.append(message)
+    return shrunk if changed else None
+
+
+def deliver(messages: list[dict], emit) -> None:
     visible: list[str] = []
     logged = False
 
@@ -656,12 +918,186 @@ def run_turn(user_text: str, emit) -> None:
             emit("error", {"message": "这次没说出话"})
         set_state("平静", emit)
         emit("done", {})
+    except ContextTooLong:
+        raise
     except Exception:
         final = "".join(visible).strip()
         if final and not logged:
             append_log("assistant", final)
         set_state("平静", emit)
         raise
+
+
+def refuse_too_long(emit) -> None:
+    emit("error", {"message": TOO_LONG_MESSAGE})
+    set_state("平静", emit)
+    emit("done", {})
+
+
+def run_turn(user_text: str, emit) -> None:
+    dream_cancel.set()
+    prior = all_records()
+    now = now_sh()
+    gap = gap_since(prior, now)
+    append_log("user", user_text)
+    set_state("思考", emit)
+    records = all_records()
+    window, overflow = fit_window(records)
+    if overflow:
+        write_overflow_notes(overflow)
+    messages: list[dict] = [
+        {
+            "role": "system",
+            "content": build_injection(now=now, gap=gap, earlier=bool(overflow)),
+        }
+    ]
+    messages.extend({"role": record["role"], "content": record["content"]} for record in window)
+    try:
+        try:
+            deliver(messages, emit)
+        except ContextTooLong:
+            shrunk = shrink_messages(messages)
+            if shrunk is None:
+                refuse_too_long(emit)
+                return
+            try:
+                deliver(shrunk, emit)
+            except ContextTooLong:
+                refuse_too_long(emit)
+    finally:
+        dream_cancel.clear()
+
+
+def dream_path() -> Path:
+    return MEMORY / "dream.json"
+
+
+def load_dream_state() -> dict:
+    path = dream_path()
+    if not path.exists():
+        return {"last_success": "", "done": []}
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return {"last_success": "", "done": []}
+    if not isinstance(data, dict):
+        return {"last_success": "", "done": []}
+    done = data.get("done") if isinstance(data.get("done"), list) else []
+    last = data.get("last_success") if isinstance(data.get("last_success"), str) else ""
+    return {"last_success": last, "done": [item for item in done if isinstance(item, str)]}
+
+
+def save_dream_state(state: dict) -> None:
+    with memory_lock:
+        write_private(dream_path(), json.dumps(state, ensure_ascii=False, indent=2) + "\n")
+
+
+def new_sessions(now: datetime | None = None) -> list[list[dict]]:
+    now = now or now_sh()
+    state = load_dream_state()
+    done = set(state["done"])
+    last = parse_ts(state["last_success"])
+    pending = []
+    for session in split_sessions(all_records()):
+        stamp = session[0].get("ts")
+        if not isinstance(stamp, str) or stamp in done:
+            continue
+        started = parse_ts(stamp)
+        if started is None or started > now:
+            continue
+        if last is not None and started <= last:
+            continue
+        pending.append(session)
+    return pending
+
+
+def dream_due(now: datetime | None = None) -> bool:
+    now = now or now_sh()
+    records = all_records()
+    if not records:
+        return False
+    pending = new_sessions(now)
+    if len(pending) < DREAM_MIN_SESSIONS:
+        return False
+    state = load_dream_state()
+    anchor = parse_ts(state["last_success"]) or parse_ts(records[0].get("ts"))
+    if anchor is None or now - anchor < DREAM_INTERVAL:
+        return False
+    return True
+
+
+def dream_should_yield() -> bool:
+    return dream_cancel.is_set() or chat_lock.locked() or current_state != "做梦"
+
+
+def write_short_index(budget: int) -> None:
+    lines = ["日期：" + today_text(), ""]
+    used = len("\n".join(lines).encode("utf-8"))
+    for line in note_index_lines():
+        extra = len(line.encode("utf-8")) + 1
+        if used + extra > budget:
+            break
+        lines.append(line)
+        used += extra
+    text = "\n".join(lines).strip() + "\n"
+    if len(text.encode("utf-8")) > budget:
+        return
+    write_private(NOTES / "index.md", text)
+
+
+def run_dream() -> bool:
+    if dream_cancel.is_set() or chat_lock.locked() or current_state not in ("平静", "做梦"):
+        return False
+    if not dream_due():
+        return False
+    if current_state == "平静" and not set_state("做梦", only_from="平静"):
+        return False
+    state = load_dream_state()
+    done = list(state["done"])
+    produced = 0
+    source_total = 0
+    try:
+        now = now_sh()
+        for session in new_sessions(now):
+            if dream_should_yield():
+                return False
+            source = sum(len(record.get("content", "").encode("utf-8")) for record in session)
+            text = render_session_note(session)
+            if not text or len(text.encode("utf-8")) > source:
+                continue
+            write_private(session_note_path(session), text)
+            produced += len(text.encode("utf-8"))
+            source_total += source
+            stamp = session[0].get("ts")
+            if isinstance(stamp, str):
+                done.append(stamp)
+        if dream_should_yield():
+            return False
+        room = max(0, source_total - produced)
+        if room > 0:
+            write_short_index(room)
+        state["done"] = done
+        state["last_success"] = now_sh().isoformat(timespec="seconds")
+        save_dream_state(state)
+        return True
+    finally:
+        set_state("平静", only_from="做梦")
+
+
+def _dream_thread() -> None:
+    try:
+        run_dream()
+    finally:
+        dream_lock.release()
+
+
+def maybe_start_dream() -> None:
+    if chat_lock.locked() or current_state != "平静" or not dream_due():
+        return
+    if not dream_lock.acquire(blocking=False):
+        return
+    dream_cancel.clear()
+    threading.Thread(target=_dream_thread, daemon=True).start()
 
 
 def build_export() -> bytes:
@@ -838,6 +1274,7 @@ class Handler(BaseHTTPRequestHandler):
                 set_state("平静", emit)
         finally:
             chat_lock.release()
+        maybe_start_dream()
 
 
 def main() -> None:
@@ -849,6 +1286,7 @@ def main() -> None:
         print(f"端口 {port} 被占用了。可以换一个：python3 server.py 8790", file=sys.stderr)
         sys.exit(1)
     print(f"Aris 在 http://127.0.0.1:{port}", flush=True)
+    maybe_start_dream()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

@@ -116,12 +116,27 @@ def main() -> None:
     assert len(injection.encode()) <= 25 * 1024
     assert "生日：1997-09-22" in injection
 
+    exercise_clock_and_dates()
+
     for index in range(100):
         server.append_log("user" if index % 2 == 0 else "assistant", f"m{index}")
     session = server.session_messages()
     assert len(session) <= 80
     assert session[-1]["content"] == "m99"
     assert session[0]["content"] != "m0"
+    records = server.all_records()
+    window, overflow = server.fit_window(records)
+    assert overflow and window[-1]["content"] == "m99"
+    source = sum(len(item["content"].encode()) for item in overflow)
+    notes = list((server.NOTES / "sessions").glob("*.md"))
+    assert notes
+    assert sum(path.stat().st_size for path in notes) <= source
+    assert "更早的在日志里" in server.build_injection()
+    log_text = "".join(path.read_text(encoding="utf-8") for path in server.LOGS.glob("*.jsonl"))
+    assert "m0" in log_text
+    assert '"content": "m0"' in log_text or "m0" in log_text
+
+    exercise_dream()
 
     server.current_state = "说话"
     assert json.loads(server.dispatch("body", '{"action":"status"}'))["state"] == "说话"
@@ -146,6 +161,111 @@ def main() -> None:
     print("ok")
 
 
+def exercise_clock_and_dates() -> None:
+    original = server.now_sh
+    fixed = server.datetime(2026, 12, 3, 12, 0, tzinfo=server.SHANGHAI)
+    day = server.LOGS / "2026-12-03.jsonl"
+    try:
+        server.now_sh = lambda: fixed
+        day.write_text(
+            json.dumps(
+                {
+                    "ts": "2026-12-03T09:00:00+08:00",
+                    "role": "user",
+                    "content": "隔了三小时",
+                },
+                ensure_ascii=False,
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        injection = server.build_injection()
+        assert "2026-12-03 12:00 Asia/Shanghai" in injection
+        assert "距上一句：3 小时" in injection
+        assert "日期以这一行为准。" in injection
+        assert "2026-02-14" not in injection.splitlines()[3]
+
+        wrote = server.dispatch(
+            "write",
+            json.dumps(
+                {
+                    "path": "notes/2026-02-14-第一次对话.md",
+                    "content": "# 2026-02-14 · 第一次对话\n他来了\n",
+                },
+                ensure_ascii=False,
+            ),
+        )
+        assert wrote == "写下了"
+        saved = server.NOTES / "2026-12-03-第一次对话.md"
+        assert saved.exists()
+        text = saved.read_text(encoding="utf-8")
+        assert text.startswith("日期：2026-12-03")
+        assert "2026-02-14" not in text
+        assert server.IDENTITY["birthday"] == "1997-09-22"
+        leftover = server.NOTES / "old-wrong.md"
+        leftover.write_text("# 2026-02-14 · 第一次对话\n聊得不多，但有几处值得记。\n", encoding="utf-8")
+        again = server.build_injection()
+        listed = next(line for line in again.splitlines() if "old-wrong.md" in line)
+        assert "聊得不多" in listed
+        assert "2026-02-14" not in listed
+    finally:
+        server.now_sh = original
+        day.unlink(missing_ok=True)
+
+
+def exercise_dream() -> None:
+    original = server.now_sh
+    base = server.datetime(2026, 11, 1, 8, 0, tzinfo=server.SHANGHAI)
+    clock = {"now": base}
+
+    def current():
+        return clock["now"]
+
+    server.now_sh = current
+    try:
+        for index in range(4):
+            clock["now"] = base + server.timedelta(minutes=31 * index)
+            server.append_log("user", f"场{index}有一句比较完整的话")
+            server.append_log("assistant", f"答{index}也留在日志里")
+        clock["now"] = base + server.timedelta(hours=25)
+        assert not server.dream_due()
+        clock["now"] = base + server.timedelta(minutes=31 * 4)
+        server.append_log("user", "场4有一句比较完整的话")
+        server.append_log("assistant", "答4也留在日志里")
+        clock["now"] = base + server.timedelta(hours=25)
+        assert server.dream_due()
+        server.current_state = "说话"
+        server.maybe_start_dream()
+        assert server.current_state == "说话"
+        assert not server.dream_path().exists()
+        server.current_state = "平静"
+        server.dream_cancel.set()
+        assert server.run_dream() is False
+        assert not server.dream_path().exists()
+        server.dream_cancel.clear()
+        assert server.run_dream() is True
+        assert server.current_state == "平静"
+        assert server.IDENTITY["name"] == "Aris"
+        assert not server.dream_due()
+        log_bytes = sum(path.stat().st_size for path in server.LOGS.glob("*.jsonl"))
+        written = list((server.NOTES / "sessions").glob("*.md"))
+        assert written
+        note_bytes = sum(path.stat().st_size for path in written)
+        index = server.NOTES / "index.md"
+        if index.exists():
+            note_bytes += index.stat().st_size
+        assert note_bytes <= log_bytes
+        gap = [
+            {"ts": (base + server.timedelta(minutes=offset)).isoformat(), "role": "user", "content": "x"}
+            for offset in (0, 10, 41)
+        ]
+        assert len(server.split_sessions(gap)) == 2
+    finally:
+        server.now_sh = original
+        server.dream_cancel.clear()
+        server.current_state = "平静"
+
+
 def sse(obj) -> bytes:
     return ("data: " + json.dumps(obj, ensure_ascii=False) + "\n\n").encode()
 
@@ -153,6 +273,7 @@ def sse(obj) -> bytes:
 class FakeDeepSeek(BaseHTTPRequestHandler):
     mode = "talk"
     bodies: list[bytes] = []
+    long_sent = False
 
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -166,6 +287,16 @@ class FakeDeepSeek(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if self.__class__.mode in ("long-once", "long-always"):
+            if self.__class__.mode == "long-always" or not self.__class__.long_sent:
+                self.__class__.long_sent = True
+                detail = b'{"error":{"message":"maximum context length exceeded"}}'
+                self.send_response(400)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(detail)))
+                self.end_headers()
+                self.wfile.write(detail)
+                return
         if self.__class__.mode == "tools":
             payload = sse(tool_chunk("list", {})) + b"data: [DONE]\n\n"
         elif len(self.__class__.bodies) == 1:
@@ -255,7 +386,9 @@ def exercise_chat(secret: str) -> None:
 
         server.run_turn("你好呀", emit)
         assert [item[1]["text"] for item in events if item[0] == "delta"] == ["我", "在。"]
-        assert (server.NOTES / "from-tool.md").read_text(encoding="utf-8") == "记下一笔"
+        noted = (server.NOTES / "from-tool.md").read_text(encoding="utf-8")
+        assert noted.startswith("日期：")
+        assert "记下一笔" in noted
         spoken = [item for item in events if item[0] == "state"]
         assert spoken[0][1]["state"] == "思考"
         assert any(item[1]["state"] == "说话" for item in spoken)
@@ -292,6 +425,22 @@ def exercise_chat(secret: str) -> None:
         except server.ApiError as exc:
             assert exc.message == "API Key 无效"
             assert secret not in exc.message
+
+        FakeDeepSeek.mode = "long-once"
+        FakeDeepSeek.long_sent = False
+        before = len(FakeDeepSeek.bodies)
+        events.clear()
+        server.run_turn("窗口太满", emit)
+        assert len(FakeDeepSeek.bodies) - before == 2
+        assert any(item[0] == "delta" for item in events)
+
+        FakeDeepSeek.mode = "long-always"
+        before = len(FakeDeepSeek.bodies)
+        events.clear()
+        server.run_turn("还是太满", emit)
+        assert len(FakeDeepSeek.bodies) - before == 2
+        assert ("error", {"message": server.TOO_LONG_MESSAGE}) in events
+        assert secret not in server.TOO_LONG_MESSAGE
     finally:
         httpd.shutdown()
         httpd.server_close()
