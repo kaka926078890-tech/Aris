@@ -5,6 +5,8 @@ const FACE = {
   "做梦": "assets/dream.jpg",
 };
 
+const PAGE = 20;
+
 const avatar = document.getElementById("avatar");
 const statusEl = document.getElementById("status");
 const logEl = document.getElementById("log");
@@ -14,6 +16,12 @@ const input = document.getElementById("input");
 const sendBtn = form.querySelector(".send");
 const chatView = document.getElementById("chat");
 const settingsView = document.getElementById("settings");
+
+let messages = [];
+let shown = PAGE;
+let live = null;
+let holding = false;
+let quietUntil = 0;
 
 function setFace(state) {
   const src = FACE[state];
@@ -26,31 +34,57 @@ function showError(text) {
   errorEl.textContent = text || "";
 }
 
-function addBubble(role, text) {
-  const row = document.createElement("div");
-  row.className = "msg " + role;
-  const bubble = document.createElement("div");
-  bubble.className = "bubble";
-  bubble.textContent = text;
-  row.appendChild(bubble);
-  logEl.appendChild(row);
-  logEl.scrollTop = logEl.scrollHeight;
-  return bubble;
+function visibleMessages() {
+  return messages.slice(Math.max(0, messages.length - shown));
 }
 
-function setBusy(busy) {
-  sendBtn.disabled = busy;
-  input.disabled = busy;
+function messageNode(msg) {
+  const row = document.createElement("article");
+  row.className = "msg " + msg.role;
+  const who = document.createElement("p");
+  who.className = "who";
+  who.textContent = msg.role === "user" ? "你" : "Aris";
+  const bubble = document.createElement("div");
+  bubble.className = "bubble";
+  renderMarkdown(bubble, msg.content || "");
+  row.append(who, bubble);
+  return { row, bubble };
 }
+
+function renderLog(anchor) {
+  const prevHeight = logEl.scrollHeight;
+  const prevTop = logEl.scrollTop;
+  logEl.replaceChildren();
+  let liveBubble = null;
+  for (const msg of visibleMessages()) {
+    const built = messageNode(msg);
+    logEl.appendChild(built.row);
+    if (live && live.msg === msg) liveBubble = built.bubble;
+  }
+  if (live) live.bubble = liveBubble;
+  if (anchor === "preserve") logEl.scrollTop = logEl.scrollHeight - prevHeight + prevTop;
+  else logEl.scrollTop = logEl.scrollHeight;
+}
+
+function loadOlder() {
+  if (holding || Date.now() < quietUntil) return;
+  if (shown >= messages.length || logEl.scrollTop > 32) return;
+  shown = Math.min(messages.length, shown + PAGE);
+  holding = true;
+  renderLog("preserve");
+  holding = false;
+  quietUntil = Date.now() + 150;
+}
+
+logEl.addEventListener("scroll", loadOlder);
 
 async function loadHistory() {
   const res = await fetch("/api/history");
   const data = await res.json();
-  logEl.replaceChildren();
-  for (const msg of data.messages || []) {
-    if (msg.role === "user" || msg.role === "assistant") addBubble(msg.role, msg.content || "");
-  }
+  messages = data.messages || [];
+  shown = PAGE;
   if (data.state) setFace(data.state);
+  renderLog("bottom");
 }
 
 async function loadSettings() {
@@ -62,6 +96,7 @@ async function loadSettings() {
   document.getElementById("id-sign").textContent = id.sign || "";
   document.getElementById("id-mbti").textContent = id.mbti || "";
   document.getElementById("base-url").value = data.base_url || "";
+  document.getElementById("tool-rounds").value = data.tool_rounds || 50;
   document.getElementById("api-key").value = "";
   const hint = document.getElementById("key-hint");
   hint.textContent = data.configured
@@ -93,6 +128,7 @@ document.getElementById("save").addEventListener("click", async () => {
   const body = {
     api_key: document.getElementById("api-key").value,
     base_url: document.getElementById("base-url").value,
+    tool_rounds: document.getElementById("tool-rounds").value,
   };
   try {
     const res = await fetch("/api/settings", {
@@ -138,16 +174,24 @@ async function readSSE(res, onEvent) {
   }
 }
 
+function setBusy(busy) {
+  sendBtn.disabled = busy;
+  input.disabled = busy;
+}
+
 form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const text = input.value.trim();
   if (!text) return;
   showError("");
   input.value = "";
-  const row = addBubble("user", text);
+  shown = PAGE;
+  const userMsg = { role: "user", content: text };
+  messages.push(userMsg);
+  renderLog("bottom");
   setBusy(true);
   setFace("思考");
-  let bubble = null;
+  live = null;
   try {
     const res = await fetch("/api/chat", {
       method: "POST",
@@ -157,7 +201,8 @@ form.addEventListener("submit", async (ev) => {
     const type = res.headers.get("content-type") || "";
     if (!res.ok || !type.includes("text/event-stream")) {
       const data = await res.json().catch(() => ({}));
-      row.remove();
+      messages.pop();
+      renderLog("bottom");
       input.value = text;
       showError(data.message || "没能说完");
       setFace("平静");
@@ -166,20 +211,29 @@ form.addEventListener("submit", async (ev) => {
     await readSSE(res, (event, data) => {
       if (event === "state" && data.state) setFace(data.state);
       if (event === "delta" && data.text) {
-        if (!bubble) bubble = addBubble("assistant", "");
-        bubble.textContent += data.text;
+        if (!live) {
+          const msg = { role: "assistant", content: "" };
+          messages.push(msg);
+          const built = messageNode(msg);
+          logEl.appendChild(built.row);
+          live = { msg, bubble: built.bubble };
+        }
+        live.msg.content += data.text;
+        if (live.bubble) renderMarkdown(live.bubble, live.msg.content);
         logEl.scrollTop = logEl.scrollHeight;
       }
       if (event === "error") showError(data.message || "没能说完");
     });
   } catch {
-    if (!bubble) {
-      row.remove();
+    if (!live) {
+      messages.pop();
+      renderLog("bottom");
       input.value = text;
     }
     showError("网络连不上");
     setFace("平静");
   } finally {
+    live = null;
     setBusy(false);
     input.focus();
   }

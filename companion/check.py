@@ -29,6 +29,10 @@ def main() -> None:
     install_net_guard()
     server.ensure_dirs()
     server.maybe_start_dream()
+    assert server.source_opens == 0
+    assert server.dispatch("source_list", "{}") == "这会儿不看"
+    assert server.dispatch("source_read", json.dumps({"path": "server.py"})) == "这会儿不看"
+    assert server.source_opens == 0
     assert server.IDENTITY["name"] == "Aris"
     assert server.IDENTITY["birthday"] == "1997-09-22"
     assert server.IDENTITY["sign"] == "处女座"
@@ -40,7 +44,18 @@ def main() -> None:
         pass
 
     names = sorted(tool["function"]["name"] for tool in server.TOOLS)
-    assert names == ["body", "edit", "list", "read", "search", "web_fetch", "web_search", "write"]
+    assert names == [
+        "body",
+        "edit",
+        "list",
+        "read",
+        "search",
+        "source_list",
+        "source_read",
+        "web_fetch",
+        "web_search",
+        "write",
+    ]
 
     secret = "sk-test-DO-NOT-LEAK"
     server.save_config(secret, "https://api.deepseek.com")
@@ -51,6 +66,22 @@ def main() -> None:
     assert "api_key" not in public
     assert public["configured"] is True
     assert public["model"] == "deepseek-chat"
+    assert public["tool_rounds"] == 50
+    server.save_config(tool_rounds=12)
+    assert server.load_config()["tool_rounds"] == 12
+    assert server.load_config()["api_key"] == secret
+    try:
+        server.save_config(tool_rounds=0)
+        raise SystemExit("不该收下这种轮数")
+    except ValueError:
+        pass
+    try:
+        server.save_config(tool_rounds=51)
+        raise SystemExit("不该收下这种轮数")
+    except ValueError:
+        pass
+    assert server.load_config()["tool_rounds"] == 12
+    server.save_config(tool_rounds=50)
     public["identity"]["name"] = "别人"
     assert server.IDENTITY["name"] == "Aris"
 
@@ -148,6 +179,7 @@ def main() -> None:
 
     exercise_dream()
     exercise_web(secret)
+    exercise_source()
 
     server.current_state = "说话"
     assert json.loads(server.dispatch("body", '{"action":"status"}'))["state"] == "说话"
@@ -233,6 +265,7 @@ def exercise_dream() -> None:
         return clock["now"]
 
     server.now_sh = current
+    opened = server.source_opens
     try:
         for index in range(4):
             clock["now"] = base + server.timedelta(minutes=31 * index)
@@ -257,6 +290,9 @@ def exercise_dream() -> None:
         assert server.run_dream() is True
         assert server.current_state == "平静"
         assert server.IDENTITY["name"] == "Aris"
+        assert server.IDENTITY["birthday"] == "1997-09-22"
+        assert server.source_opens == opened
+        assert server.dispatch("source_read", json.dumps({"path": "server.py"})) == "这会儿不看"
         assert not server.dream_due()
         log_bytes = sum(path.stat().st_size for path in server.LOGS.glob("*.jsonl"))
         written = list((server.NOTES / "sessions").glob("*.md"))
@@ -271,6 +307,10 @@ def exercise_dream() -> None:
             for offset in (0, 10, 41)
         ]
         assert len(server.split_sessions(gap)) == 2
+        shown = server.history_for_ui()
+        assert shown
+        assert len(shown) <= server.UI_MAX_MESSAGES
+        assert shown[-1]["role"] in ("user", "assistant")
     finally:
         server.now_sh = original
         server.dream_cancel.clear()
@@ -535,6 +575,78 @@ def say(*parts: str) -> bytes:
     return chunks + b"data: [DONE]\n\n"
 
 
+def exercise_source() -> None:
+    code = server.ROOT / "server.py"
+    before = code.read_bytes()
+    full = before.decode()
+    assert server.dispatch("source_read", json.dumps({"path": "server.py"})) == "这会儿不看"
+    server.reply_open = True
+    link = server.ROOT / "zz-check-leak.py"
+    outside = Path(tmp) / "outside-src.py"
+    outside.write_text("SECRET-OUTSIDE", encoding="utf-8")
+    notes = note_bytes()
+    try:
+        os.symlink(outside, link)
+        listed = server.dispatch("source_list", "{}")
+        assert "server.py" in listed.splitlines()
+        assert "static/app.js" in listed.splitlines()
+        assert all(not line.startswith("data/") and "config.json" not in line and not line.startswith(".git") for line in listed.splitlines())
+        assert "v1/" not in listed and "v2/" not in listed and "v3/" not in listed
+        assert "zz-check-leak.py" not in listed
+        for path in ("data/config.json", "config.json", "../server.py", "/etc/passwd", "zz-check-leak.py", ".git/HEAD"):
+            assert server.dispatch("source_read", json.dumps({"path": path})) == "没有这个文件"
+        image = next(line for line in listed.splitlines() if line.endswith(".jpg"))
+        seen = server.dispatch("source_read", json.dumps({"path": image}))
+        assert seen.startswith("图片 ")
+        assert "字节" in seen
+        assert "\xff" not in seen
+        head = server.dispatch("source_read", json.dumps({"path": "server.py", "start_line": 1, "end_line": 3}))
+        file_lines = full.splitlines()
+        assert head == "\n".join(f"{number}|{file_lines[number - 1]}" for number in (1, 2, 3))
+        deliver_at = next(number for number, line in enumerate(file_lines, 1) if line.startswith("def deliver"))
+        chunk = server.dispatch(
+            "source_read",
+            json.dumps({"path": "server.py", "start_line": deliver_at, "end_line": deliver_at + 3}),
+        )
+        assert f"{deliver_at}|def deliver" in chunk
+        assert "1|#!/usr/bin/env python3" not in chunk
+        whole = server.dispatch("source_read", json.dumps({"path": "server.py"}))
+        assert len(whole.encode()) <= server.TOOL_RESULT_MAX
+        assert whole.endswith("…")
+        assert note_bytes() == notes
+        refused = server.dispatch(
+            "write",
+            json.dumps({"path": "notes/src.md", "content": full}, ensure_ascii=False),
+        )
+        assert refused == "笔记只留结论和出处"
+        assert not (server.NOTES / "src.md").exists()
+        pasted = server.dispatch(
+            "write",
+            json.dumps({"path": "notes/src.md", "content": whole}, ensure_ascii=False),
+        )
+        assert pasted == "笔记只留结论和出处"
+        kept = server.dispatch(
+            "write",
+            json.dumps({"path": "notes/src.md", "content": "看过 server.py 的 deliver。\n"}, ensure_ascii=False),
+        )
+        assert kept == "写下了"
+        edited = server.dispatch(
+            "edit",
+            json.dumps(
+                {"path": "notes/src.md", "old": "deliver", "new": whole[:400]},
+                ensure_ascii=False,
+            ),
+        )
+        assert edited == "笔记只留结论和出处"
+        assert "hack" not in server.dispatch("write", json.dumps({"path": "server.py", "content": "hack"}))
+        assert code.read_bytes() == before
+    finally:
+        server.reply_open = False
+        server.turn_pages.clear()
+        if link.is_symlink() or link.exists():
+            link.unlink()
+
+
 def exercise_chat(secret: str) -> None:
     FakeDeepSeek.mode = "talk"
     FakeDeepSeek.bodies = []
@@ -577,10 +689,11 @@ def exercise_chat(secret: str) -> None:
         assert "记下一笔" not in log_text
 
         FakeDeepSeek.mode = "tools"
+        server.save_config(tool_rounds=3)
         before = len(FakeDeepSeek.bodies)
         events.clear()
         server.run_turn("再找找", emit)
-        assert len(FakeDeepSeek.bodies) - before == server.MAX_TOOL_ROUNDS + 1
+        assert len(FakeDeepSeek.bodies) - before == server.load_config()["tool_rounds"] + 1
         assert ("error", {"message": "这次没说出话"}) in events
 
         FakeDeepSeek.mode = "401"

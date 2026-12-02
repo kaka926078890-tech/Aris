@@ -1,4 +1,5 @@
 {
   "base_url": "https://api.deepseek.com",
-  "api_key": ""
+  "api_key": "",
+  "tool_rounds": 50
 }

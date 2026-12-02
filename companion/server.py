@@ -59,8 +59,11 @@ TOO_LONG_MESSAGE = "这句话太长，窗口收过一次还是放不下。"
 # shortcut: 界面最多带最近 400 条；更早的仍在日志里，导出是全的。
 UI_MAX_MESSAGES = 400
 SEARCH_MAX_HITS = 30
-MAX_TOOL_ROUNDS = 4
+# shortcut: 一轮最多 50 次工具。再高，一次回话会拖太久。
+TOOL_ROUNDS_MAX = 50
 TOOL_RESULT_MAX = 8000
+SOURCE_EXT = {".py", ".md", ".html", ".css", ".js", ".jpg", ".jpeg", ".png", ".gif", ".webp"}
+SOURCE_SKIP = {"data", ".git", "v1", "v2", "v3"}
 # shortcut: 公开网页 8 秒、最多 4 次跳转、正文 256KB。再大就当这次没打开。
 WEB_TIMEOUT = 8
 WEB_MAX_REDIRECTS = 4
@@ -80,6 +83,7 @@ dream_cancel = threading.Event()
 current_state = "平静"
 reply_open = False
 turn_pages: list[str] = []
+source_opens = 0
 
 
 def ensure_dirs() -> None:
@@ -105,8 +109,16 @@ def valid_base(url: str) -> bool:
     return parsed.scheme in ("http", "https") and bool(parsed.netloc) and " " not in url
 
 
+def parse_rounds(value) -> int:
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= TOOL_ROUNDS_MAX:
+        raise ValueError(f"轮数要在 1 到 {TOOL_ROUNDS_MAX}")
+    return value
+
+
 def load_config() -> dict:
-    blank = {"base_url": DEFAULT_BASE, "api_key": ""}
+    blank = {"base_url": DEFAULT_BASE, "api_key": "", "tool_rounds": TOOL_ROUNDS_MAX}
     if not CONFIG_PATH.exists():
         return blank
     try:
@@ -121,10 +133,14 @@ def load_config() -> dict:
         base = DEFAULT_BASE
     if not isinstance(key, str):
         key = ""
-    return {"base_url": base.rstrip("/"), "api_key": key}
+    try:
+        rounds = parse_rounds(data.get("tool_rounds", TOOL_ROUNDS_MAX))
+    except ValueError:
+        rounds = TOOL_ROUNDS_MAX
+    return {"base_url": base.rstrip("/"), "api_key": key, "tool_rounds": rounds}
 
 
-def save_config(api_key: str | None = None, base_url: str | None = None) -> None:
+def save_config(api_key: str | None = None, base_url: str | None = None, tool_rounds=None) -> None:
     current = load_config()
     if isinstance(api_key, str) and api_key.strip():
         current["api_key"] = api_key.strip()
@@ -132,9 +148,15 @@ def save_config(api_key: str | None = None, base_url: str | None = None) -> None
         if not valid_base(base_url):
             raise ValueError("接口地址不对")
         current["base_url"] = base_url.strip().rstrip("/")
+    if tool_rounds not in (None, ""):
+        current["tool_rounds"] = parse_rounds(tool_rounds)
     ensure_dirs()
     payload = json.dumps(
-        {"api_key": current.get("api_key") or "", "base_url": current["base_url"]},
+        {
+            "api_key": current.get("api_key") or "",
+            "base_url": current["base_url"],
+            "tool_rounds": current["tool_rounds"],
+        },
         ensure_ascii=False,
         indent=2,
     )
@@ -148,6 +170,7 @@ def public_settings() -> dict:
         "configured": bool(config.get("api_key")),
         "base_url": config.get("base_url") or DEFAULT_BASE,
         "model": MODEL,
+        "tool_rounds": config["tool_rounds"],
     }
 
 
@@ -510,13 +533,10 @@ def session_messages() -> list[dict]:
 
 
 def history_for_ui() -> list[dict]:
-    messages = [
-        {"role": record["role"], "content": record["content"]}
-        for record in iter_messages()
-    ]
-    if len(messages) > UI_MAX_MESSAGES:
-        return messages[-UI_MAX_MESSAGES:]
-    return messages
+    records = list(iter_messages())
+    if len(records) > UI_MAX_MESSAGES:
+        records = records[-UI_MAX_MESSAGES:]
+    return [{"role": record["role"], "content": record["content"]} for record in records]
 
 
 def clip_result(text: str) -> str:
@@ -563,7 +583,7 @@ def tool_write(args: dict) -> str:
     if len(content.encode("utf-8")) > WRITE_MAX_BYTES:
         return "太长了，这次没写"
     content = stamp_content(content)
-    if holds_page(content):
+    if holds_page(content) or holds_source(content):
         return "笔记只留结论和出处"
     dest = resolve_under(MEMORY, dated_rel(str(args.get("path") or "")))
     if dest is None:
@@ -601,7 +621,7 @@ def tool_edit(args: dict) -> str:
     updated = text.replace(old, new, 1)
     if len(updated.encode("utf-8")) > WRITE_MAX_BYTES:
         return "太长了，这次没改"
-    if holds_page(updated):
+    if holds_page(updated) or holds_source(updated):
         return "笔记只留结论和出处"
     with memory_lock:
         write_private(dest, updated)
@@ -639,6 +659,97 @@ def tool_body(args: dict) -> str:
     if args.get("action") == "status":
         return json.dumps({"state": current_state}, ensure_ascii=False)
     return "身体未接入"
+
+
+def source_kept(path: Path) -> bool:
+    if not path.is_file() or path.is_symlink():
+        return False
+    if not inside(path, ROOT):
+        return False
+    if path.name == "config.json" or path.suffix.lower() not in SOURCE_EXT:
+        return False
+    try:
+        parts = path.resolve().relative_to(ROOT.resolve()).parts
+    except (OSError, ValueError):
+        return False
+    if any(part in SOURCE_SKIP or part.startswith(".") for part in parts):
+        return False
+    try:
+        if path.resolve() == CONFIG_PATH.resolve():
+            return False
+    except OSError:
+        return False
+    return True
+
+
+def source_files() -> list[Path]:
+    found = []
+    if not ROOT.is_dir():
+        return found
+    for dirpath, dirnames, filenames in os.walk(ROOT):
+        dirnames[:] = [name for name in dirnames if name not in SOURCE_SKIP and not name.startswith(".")]
+        base = Path(dirpath)
+        for name in filenames:
+            if name.startswith(".") or name == "config.json":
+                continue
+            path = base / name
+            if source_kept(path):
+                found.append(path)
+    found.sort(key=lambda item: item.as_posix())
+    return found
+
+
+def optional_line(args: dict, key: str) -> tuple[bool, int | None]:
+    if key not in args or args[key] in (None, ""):
+        return True, None
+    value = args[key]
+    if isinstance(value, str) and value.strip().isdigit():
+        value = int(value.strip())
+    if isinstance(value, bool) or not isinstance(value, int):
+        return False, None
+    return True, value
+
+
+def tool_source_list(args: dict) -> str:
+    if not reply_open:
+        return "这会儿不看"
+    lines = [path.relative_to(ROOT).as_posix() for path in source_files()]
+    return "\n".join(lines) if lines else "空的"
+
+
+def tool_source_read(args: dict) -> str:
+    global source_opens
+    if not reply_open:
+        return "这会儿不看"
+    dest = resolve_under(ROOT, str(args.get("path") or ""))
+    if dest is None or not source_kept(dest):
+        return "没有这个文件"
+    rel = dest.relative_to(ROOT).as_posix()
+    # shortcut: 图片只回报大小，字节不进这一轮。
+    if dest.suffix.lower() in {".jpg", ".jpeg", ".png", ".gif", ".webp"}:
+        source_opens += 1
+        return f"图片 {rel}，{dest.stat().st_size} 字节"
+    ok_start, start = optional_line(args, "start_line")
+    ok_end, end = optional_line(args, "end_line")
+    if not ok_start or not ok_end:
+        return "没看懂"
+    try:
+        lines = dest.read_text(encoding="utf-8", errors="ignore").splitlines()
+    except OSError:
+        return "没有这个文件"
+    source_opens += 1
+    if not lines:
+        return "空的"
+    if start is None:
+        start = 1
+    if end is None:
+        end = len(lines)
+    if start < 1 or end < start or start > len(lines):
+        return "没有这些行"
+    end = min(end, len(lines))
+    body = "\n".join(f"{number}|{lines[number - 1]}" for number in range(start, end + 1))
+    turn_pages.append(body)
+    return scrub(body)
 
 
 class NetBlocked(Exception):
@@ -792,6 +903,21 @@ def open_public(url: str, method: str = "GET", data: bytes | None = None) -> tup
             raise NetFail()
         return current, body, headers.get("content-type", "")
     raise NetFail()
+
+
+def holds_source(content: str) -> bool:
+    if len(content) < PAGE_WHOLE:
+        return False
+    for path in source_files():
+        if path.suffix.lower() not in {".py", ".md", ".html", ".css", ".js"}:
+            continue
+        try:
+            text = path.read_text(encoding="utf-8")
+        except (OSError, UnicodeDecodeError):
+            continue
+        if len(text) >= PAGE_WHOLE and text in content:
+            return True
+    return False
 
 
 def holds_page(content: str) -> bool:
@@ -1056,6 +1182,30 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "source_list",
+            "description": "列出自己的源码和静态文件。",
+            "parameters": {"type": "object", "properties": {}},
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "source_read",
+            "description": "按行读自己的源码。path 相对程序目录。start_line 和 end_line 可省略。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "start_line": {"type": "integer"},
+                    "end_line": {"type": "integer"},
+                },
+                "required": ["path"],
+            },
+        },
+    },
 ]
 
 TOOL_FN = {
@@ -1067,6 +1217,8 @@ TOOL_FN = {
     "web_search": tool_web_search,
     "web_fetch": tool_web_fetch,
     "body": tool_body,
+    "source_list": tool_source_list,
+    "source_read": tool_source_read,
 }
 
 
@@ -1229,8 +1381,9 @@ def deliver(messages: list[dict], emit) -> None:
         emit("delta", {"text": text})
 
     try:
-        for round_index in range(MAX_TOOL_ROUNDS + 1):
-            allow = round_index < MAX_TOOL_ROUNDS
+        rounds = load_config()["tool_rounds"]
+        for round_index in range(rounds + 1):
+            allow = round_index < rounds
             content, calls = stream_completion(messages, allow, on_delta)
             if not calls or not allow:
                 break
@@ -1556,7 +1709,7 @@ class Handler(BaseHTTPRequestHandler):
         if path in ("/", "/index.html"):
             self.send_file(STATIC / "index.html")
             return
-        if path in ("/app.css", "/app.js"):
+        if path in ("/app.css", "/app.js", "/markdown.js"):
             self.send_file(STATIC / path.lstrip("/"))
             return
         if path.startswith("/assets/"):
@@ -1580,7 +1733,8 @@ class Handler(BaseHTTPRequestHandler):
             self.send_json(400, {"message": "没看懂"})
             return
         try:
-            save_config(body.get("api_key"), body.get("base_url"))
+            rounds = body.get("tool_rounds") if "tool_rounds" in body else None
+            save_config(body.get("api_key"), body.get("base_url"), rounds)
         except ValueError as exc:
             self.send_json(400, {"message": str(exc)})
             return
