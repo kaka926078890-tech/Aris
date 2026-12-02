@@ -3,9 +3,12 @@
 
 from __future__ import annotations
 
+import http.client
+import ipaddress
 import json
 import os
 import re
+import socket
 import sys
 import threading
 import urllib.error
@@ -13,6 +16,7 @@ import urllib.parse
 import urllib.request
 import zipfile
 from datetime import datetime, timedelta
+from html.parser import HTMLParser
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from io import BytesIO
 from pathlib import Path
@@ -57,6 +61,14 @@ UI_MAX_MESSAGES = 400
 SEARCH_MAX_HITS = 30
 MAX_TOOL_ROUNDS = 4
 TOOL_RESULT_MAX = 8000
+# shortcut: 公开网页 8 秒、最多 4 次跳转、正文 256KB。再大就当这次没打开。
+WEB_TIMEOUT = 8
+WEB_MAX_REDIRECTS = 4
+WEB_MAX_BYTES = 256 * 1024
+WEB_SEARCH_URL = "https://html.duckduckgo.com/html/"
+# shortcut: 笔记里出现页面连续 180 字就拒绝。短于 40 字的整页照抄挡不住。
+PAGE_SPAN = 180
+PAGE_WHOLE = 40
 
 STATES = ("平静", "思考", "说话", "做梦")
 
@@ -66,6 +78,8 @@ chat_lock = threading.Lock()
 dream_lock = threading.Lock()
 dream_cancel = threading.Event()
 current_state = "平静"
+reply_open = False
+turn_pages: list[str] = []
 
 
 def ensure_dirs() -> None:
@@ -549,6 +563,8 @@ def tool_write(args: dict) -> str:
     if len(content.encode("utf-8")) > WRITE_MAX_BYTES:
         return "太长了，这次没写"
     content = stamp_content(content)
+    if holds_page(content):
+        return "笔记只留结论和出处"
     dest = resolve_under(MEMORY, dated_rel(str(args.get("path") or "")))
     if dest is None:
         return "只能看记忆目录里的文件"
@@ -585,6 +601,8 @@ def tool_edit(args: dict) -> str:
     updated = text.replace(old, new, 1)
     if len(updated.encode("utf-8")) > WRITE_MAX_BYTES:
         return "太长了，这次没改"
+    if holds_page(updated):
+        return "笔记只留结论和出处"
     with memory_lock:
         write_private(dest, updated)
     return "改好了"
@@ -621,6 +639,313 @@ def tool_body(args: dict) -> str:
     if args.get("action") == "status":
         return json.dumps({"state": current_state}, ensure_ascii=False)
     return "身体未接入"
+
+
+class NetBlocked(Exception):
+    pass
+
+
+class NetFail(Exception):
+    pass
+
+
+def scrub(text: str) -> str:
+    key = load_config().get("api_key") or ""
+    if isinstance(key, str) and len(key) >= 8 and key in text:
+        return text.replace(key, "")
+    return text
+
+
+# shortcut: 不拿 ipaddress.is_private 当私网。它把 198.18.0.0/15 也算进去，本机解析公开站会落到这里。
+_BLOCKED_NETS = (
+    ipaddress.ip_network("0.0.0.0/8"),
+    ipaddress.ip_network("10.0.0.0/8"),
+    ipaddress.ip_network("127.0.0.0/8"),
+    ipaddress.ip_network("169.254.0.0/16"),
+    ipaddress.ip_network("172.16.0.0/12"),
+    ipaddress.ip_network("192.168.0.0/16"),
+    ipaddress.ip_network("224.0.0.0/4"),
+    ipaddress.ip_network("::/128"),
+    ipaddress.ip_network("::1/128"),
+    ipaddress.ip_network("fc00::/7"),
+    ipaddress.ip_network("fe80::/10"),
+    ipaddress.ip_network("ff00::/8"),
+)
+
+
+def blocked_ip(text: str) -> bool:
+    bare = text.split("%", 1)[0].strip("[]")
+    try:
+        ip = ipaddress.ip_address(bare)
+    except ValueError:
+        return False
+    if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
+        ip = ip.ipv4_mapped
+    return any(ip in net for net in _BLOCKED_NETS)
+
+
+def blocked_host(host: str) -> bool:
+    host = host.strip(".").lower()
+    if not host or host == "localhost" or host.endswith(".localhost"):
+        return True
+    if blocked_ip(host):
+        return True
+    if host.isdigit():
+        value = int(host)
+        if 0 <= value <= 0xFFFFFFFF:
+            return blocked_ip(str(ipaddress.IPv4Address(value)))
+        return True
+    return False
+
+
+def url_blocked(url: str) -> bool:
+    try:
+        parsed = urllib.parse.urlsplit(url.strip())
+    except ValueError:
+        return True
+    host = parsed.hostname
+    if parsed.scheme not in ("http", "https") or not host:
+        return True
+    return blocked_host(host)
+
+
+def host_ips(hostname: str, port: int) -> list[str]:
+    found = []
+    for info in socket.getaddrinfo(hostname, port, type=socket.SOCK_STREAM):
+        ip = info[4][0].split("%", 1)[0]
+        if ip not in found:
+            found.append(ip)
+    return found
+
+
+def outbound_headers(content_type: str | None = None) -> dict:
+    headers = {
+        "User-Agent": "Aris/companion",
+        "Accept": "text/html,text/plain;q=0.9,*/*;q=0.8",
+    }
+    if content_type:
+        headers["Content-Type"] = content_type
+    key = load_config().get("api_key") or ""
+    if isinstance(key, str) and len(key) >= 8:
+        headers = {name: value.replace(key, "") for name, value in headers.items()}
+    return headers
+
+
+def http_exchange(url: str, method: str, data: bytes | None, headers: dict) -> tuple[int, dict, bytes]:
+    parsed = urllib.parse.urlsplit(url)
+    port = parsed.port or (443 if parsed.scheme == "https" else 80)
+    path = parsed.path or "/"
+    if parsed.query:
+        path += "?" + parsed.query
+    if parsed.scheme == "https":
+        conn = http.client.HTTPSConnection(parsed.hostname, port, timeout=WEB_TIMEOUT)
+    else:
+        conn = http.client.HTTPConnection(parsed.hostname, port, timeout=WEB_TIMEOUT)
+    try:
+        conn.request(method, path, body=data, headers=headers)
+        peer = ""
+        if conn.sock is not None:
+            peer = conn.sock.getpeername()[0]
+        if blocked_ip(peer):
+            raise NetBlocked()
+        response = conn.getresponse()
+        body = response.read(WEB_MAX_BYTES + 1)
+        header_map = {key.lower(): value for key, value in response.headers.items()}
+        return response.status, header_map, body[:WEB_MAX_BYTES]
+    finally:
+        conn.close()
+
+
+def open_public(url: str, method: str = "GET", data: bytes | None = None) -> tuple[str, bytes, str]:
+    current = scrub(url)
+    if data:
+        key = load_config().get("api_key") or ""
+        if isinstance(key, str) and len(key) >= 8:
+            data = data.replace(key.encode(), b"")
+    for _ in range(WEB_MAX_REDIRECTS + 1):
+        if url_blocked(current):
+            raise NetBlocked()
+        parsed = urllib.parse.urlsplit(current)
+        port = parsed.port or (443 if parsed.scheme == "https" else 80)
+        try:
+            ips = host_ips(parsed.hostname or "", port)
+        except OSError as exc:
+            raise NetFail() from exc
+        if not ips or any(blocked_ip(ip) for ip in ips):
+            raise NetBlocked()
+        kind = "application/x-www-form-urlencoded" if data is not None else None
+        try:
+            status, headers, body = http_exchange(current, method, data, outbound_headers(kind))
+        except NetBlocked:
+            raise
+        except (TimeoutError, OSError) as exc:
+            raise NetFail() from exc
+        if status in (301, 302, 303, 307, 308):
+            location = headers.get("location") or ""
+            if not location:
+                raise NetFail()
+            current = scrub(urllib.parse.urljoin(current, location))
+            method = "GET"
+            data = None
+            continue
+        if status < 200 or status >= 300:
+            raise NetFail()
+        return current, body, headers.get("content-type", "")
+    raise NetFail()
+
+
+def holds_page(content: str) -> bool:
+    for page in turn_pages:
+        if len(page) >= PAGE_WHOLE and page in content:
+            return True
+        if len(page) < PAGE_SPAN:
+            continue
+        step = PAGE_SPAN // 2
+        for index in range(0, len(page) - PAGE_SPAN + 1, step):
+            if page[index : index + PAGE_SPAN] in content:
+                return True
+    return False
+
+
+class VisibleText(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.parts: list[str] = []
+        self.skip = 0
+
+    def handle_starttag(self, tag, attrs):
+        if tag in ("script", "style", "noscript"):
+            self.skip += 1
+        elif tag in ("p", "br", "div", "li", "tr", "h1", "h2", "h3", "h4", "section", "article"):
+            self.parts.append("\n")
+
+    def handle_endtag(self, tag):
+        if tag in ("script", "style", "noscript") and self.skip:
+            self.skip -= 1
+        elif tag in ("p", "div", "li", "tr", "h1", "h2", "h3", "h4"):
+            self.parts.append("\n")
+
+    def handle_data(self, data):
+        if not self.skip:
+            self.parts.append(data)
+
+
+def visible_text(raw: bytes, content_type: str) -> str:
+    charset = "utf-8"
+    lower = content_type.lower()
+    if "charset=" in lower:
+        charset = lower.split("charset=", 1)[1].split(";", 1)[0].strip(" \"'") or "utf-8"
+    try:
+        text = raw.decode(charset, errors="ignore")
+    except LookupError:
+        text = raw.decode("utf-8", errors="ignore")
+    sample = text.lstrip()[:400].lower()
+    if "html" in lower or "<html" in sample or "<body" in sample or "<p" in sample or "<script" in sample:
+        parser = VisibleText()
+        parser.feed(text)
+        text = "".join(parser.parts)
+    lines = [" ".join(line.split()) for line in text.splitlines()]
+    return "\n".join(line for line in lines if line).strip()
+
+
+def unwrap_ddg(href: str) -> str:
+    href = href.strip()
+    if href.startswith("//"):
+        href = "https:" + href
+    parsed = urllib.parse.urlsplit(href)
+    host = (parsed.hostname or "").lower()
+    if host.endswith("duckduckgo.com") and parsed.path.startswith("/l/"):
+        target = urllib.parse.parse_qs(parsed.query).get("uddg", [""])[0]
+        return target
+    return href
+
+
+class SearchPage(HTMLParser):
+    def __init__(self):
+        super().__init__(convert_charrefs=True)
+        self.hits: list[list[str]] = []
+        self._capture = ""
+        self._buf: list[str] = []
+        self._href = ""
+
+    def handle_starttag(self, tag, attrs):
+        if tag != "a":
+            return
+        attr = dict(attrs)
+        classes = attr.get("class") or ""
+        if "result__a" in classes:
+            self._capture = "a"
+            self._href = attr.get("href") or ""
+            self._buf = []
+        elif "result__snippet" in classes:
+            self._capture = "s"
+            self._buf = []
+
+    def handle_endtag(self, tag):
+        if tag != "a" or not self._capture:
+            return
+        text = " ".join("".join(self._buf).split())
+        if self._capture == "a" and text:
+            url = unwrap_ddg(self._href)
+            if url.startswith(("http://", "https://")) and not url_blocked(url):
+                self.hits.append([text, url, ""])
+        elif self._capture == "s" and self.hits and text:
+            self.hits[-1][2] = text
+        self._capture = ""
+
+    def handle_data(self, data):
+        if self._capture:
+            self._buf.append(data)
+
+
+def format_hits(hits: list[list[str]]) -> str:
+    blocks = []
+    for title, url, snippet in hits[:5]:
+        lines = [title, url]
+        if snippet:
+            lines.append(snippet)
+        blocks.append("\n".join(lines))
+    return "\n\n".join(blocks)
+
+
+def tool_web_search(args: dict) -> str:
+    if not reply_open:
+        return "这会儿不查"
+    query = args.get("query")
+    if not isinstance(query, str):
+        return "这次没查到"
+    query = scrub(query.strip())
+    if not query:
+        return "这次没查到"
+    body = urllib.parse.urlencode({"q": query}).encode()
+    try:
+        _final, raw, _ctype = open_public(WEB_SEARCH_URL, "POST", body)
+    except (NetFail, NetBlocked, OSError, TimeoutError):
+        return "这次没查到"
+    parser = SearchPage()
+    parser.feed(raw.decode("utf-8", errors="ignore"))
+    if not parser.hits:
+        return "这次没查到"
+    return format_hits(parser.hits)
+
+
+def tool_web_fetch(args: dict) -> str:
+    if not reply_open:
+        return "这会儿不查"
+    url = args.get("url")
+    if not isinstance(url, str) or url_blocked(url):
+        return "这个地址不开"
+    try:
+        final, raw, content_type = open_public(scrub(url))
+    except NetBlocked:
+        return "这个地址不开"
+    except (NetFail, OSError, TimeoutError):
+        return "这次没打开"
+    text = visible_text(raw, content_type)
+    if not text:
+        return "这次没打开"
+    turn_pages.append(text)
+    return f"来源：{final}\n\n{text}"
 
 
 TOOLS = [
@@ -693,6 +1018,30 @@ TOOLS = [
     {
         "type": "function",
         "function": {
+            "name": "web_search",
+            "description": "查公开网页。返回标题和来源。",
+            "parameters": {
+                "type": "object",
+                "properties": {"query": {"type": "string"}},
+                "required": ["query"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "web_fetch",
+            "description": "打开一个公开网页，只取可见文字。",
+            "parameters": {
+                "type": "object",
+                "properties": {"url": {"type": "string"}},
+                "required": ["url"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
             "name": "body",
             "description": "身体。",
             "parameters": {
@@ -715,6 +1064,8 @@ TOOL_FN = {
     "write": tool_write,
     "edit": tool_edit,
     "search": tool_search,
+    "web_search": tool_web_search,
+    "web_fetch": tool_web_fetch,
     "body": tool_body,
 }
 
@@ -866,6 +1217,9 @@ def shrink_messages(messages: list[dict]) -> list[dict] | None:
 
 
 def deliver(messages: list[dict], emit) -> None:
+    global reply_open
+    reply_open = True
+    turn_pages.clear()
     visible: list[str] = []
     logged = False
 
@@ -926,6 +1280,9 @@ def deliver(messages: list[dict], emit) -> None:
             append_log("assistant", final)
         set_state("平静", emit)
         raise
+    finally:
+        reply_open = False
+        turn_pages.clear()
 
 
 def refuse_too_long(emit) -> None:

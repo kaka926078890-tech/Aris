@@ -17,8 +17,18 @@ os.environ["ARIS_DATA"] = tmp
 import server  # noqa: E402
 
 
+def install_net_guard() -> None:
+    def guard(*_args, **_kwargs):
+        raise AssertionError("不该上网")
+
+    server.http_exchange = guard
+    server.host_ips = guard
+
+
 def main() -> None:
+    install_net_guard()
     server.ensure_dirs()
+    server.maybe_start_dream()
     assert server.IDENTITY["name"] == "Aris"
     assert server.IDENTITY["birthday"] == "1997-09-22"
     assert server.IDENTITY["sign"] == "处女座"
@@ -30,7 +40,7 @@ def main() -> None:
         pass
 
     names = sorted(tool["function"]["name"] for tool in server.TOOLS)
-    assert names == ["body", "edit", "list", "read", "search", "write"]
+    assert names == ["body", "edit", "list", "read", "search", "web_fetch", "web_search", "write"]
 
     secret = "sk-test-DO-NOT-LEAK"
     server.save_config(secret, "https://api.deepseek.com")
@@ -137,6 +147,7 @@ def main() -> None:
     assert '"content": "m0"' in log_text or "m0" in log_text
 
     exercise_dream()
+    exercise_web(secret)
 
     server.current_state = "说话"
     assert json.loads(server.dispatch("body", '{"action":"status"}'))["state"] == "说话"
@@ -264,6 +275,160 @@ def exercise_dream() -> None:
         server.now_sh = original
         server.dream_cancel.clear()
         server.current_state = "平静"
+
+
+def note_bytes() -> dict:
+    found = {}
+    for path in server.NOTES.rglob("*"):
+        if path.is_file() and not path.is_symlink():
+            found[path.relative_to(server.NOTES).as_posix()] = path.read_bytes()
+    return found
+
+
+def exercise_web(secret: str) -> None:
+    assert server.dispatch("web_search", json.dumps({"query": "example"})) == "这会儿不查"
+    assert server.dispatch("web_fetch", json.dumps({"url": "https://example.com"})) == "这会儿不查"
+    assert server.IDENTITY["name"] == "Aris"
+    assert server.IDENTITY["birthday"] == "1997-09-22"
+
+    hops = []
+    lookups = []
+
+    def exchange(url, method, data, headers):
+        hops.append((url, method, data, headers))
+        blob = url + json.dumps(headers, ensure_ascii=False) + (data or b"").decode("utf-8", "ignore")
+        assert secret not in blob
+        assert "api.deepseek.com" not in blob
+        assert "authorization" not in {key.lower() for key in headers}
+        if url.startswith(server.WEB_SEARCH_URL):
+            if data and b"empty" in data:
+                return 200, {"content-type": "text/html"}, b"<html><p>https://evil.example/nope</p></html>"
+            if data and b"down" in data:
+                raise TimeoutError()
+            page = (
+                "<html><p>https://evil.example/nope</p>"
+                '<a class="result__a" href="https://duckduckgo.com/l/?uddg=https%3A%2F%2Fexample.com%2Fdocs">Example Docs</a>'
+                '<a class="result__snippet">A short snippet.</a></html>'
+            )
+            return 200, {"content-type": "text/html"}, page.encode()
+        if url.startswith("https://example.com/bounce"):
+            return 302, {"location": "http://10.1.1.1/hidden"}, b"secret-body"
+        if url.startswith("https://example.com/big"):
+            return 200, {"content-type": "text/plain"}, b"Z" * 30000
+        if url.startswith("https://example.com/page"):
+            body = b"<html><script>KEYTOKEN</script><p>Example Domain visible</p></html>"
+            return 200, {"content-type": "text/html"}, body
+        if url.startswith("https://example.com/fail"):
+            raise TimeoutError()
+        return 500, {"content-type": "text/plain"}, b""
+
+    def ips(host, port):
+        lookups.append(host)
+        if host == "missing.test":
+            raise OSError("no dns")
+        return ["1.1.1.1"]
+
+    previous_hop = server.http_exchange
+    previous_ips = server.host_ips
+    server.http_exchange = exchange
+    server.host_ips = ips
+    server.reply_open = True
+    server.turn_pages.clear()
+    try:
+        blocked = [
+            "http://127.0.0.1/",
+            "http://127.0.0.1:9/x",
+            "http://localhost/admin",
+            "http://[::1]/",
+            "http://[fe80::1]/",
+            "http://192.168.0.8/a",
+            "http://10.0.0.2/",
+            "http://172.16.5.5/",
+            "http://169.254.169.254/latest",
+            "http://0.0.0.0/",
+            "http://2130706433/",
+            "file:///etc/passwd",
+            "data:text/html,hi",
+        ]
+        for url in blocked:
+            before = len(hops)
+            looked = len(lookups)
+            assert server.dispatch("web_fetch", json.dumps({"url": url})) == "这个地址不开"
+            assert len(hops) == before
+            assert len(lookups) == looked
+
+        assert server.dispatch("web_fetch", json.dumps({"url": "https://example.com/bounce"})) == "这个地址不开"
+        assert len(hops) == 1
+        assert "10.1.1.1" not in hops[0][0]
+        assert b"secret-body" not in (hops[0][2] or b"")
+
+        quiet = len(hops)
+        assert server.dispatch("web_search", json.dumps({"query": secret})) == "这次没查到"
+        assert len(hops) == quiet
+
+        marked = f"https://example.com/page?token={secret}"
+        visible = server.dispatch("web_fetch", json.dumps({"url": marked}))
+        assert "KEYTOKEN" not in visible
+        assert "Example Domain visible" in visible
+        assert secret not in hops[-1][0]
+        assert all(secret not in value for value in hops[-1][3].values())
+
+        assert server.dispatch("web_search", json.dumps({"query": "down"})) == "这次没查到"
+        assert server.dispatch("web_search", json.dumps({"query": "empty"})) == "这次没查到"
+        found = server.dispatch("web_search", json.dumps({"query": f"docs {secret}"}))
+        assert "https://example.com/docs" in found
+        assert "evil.example" not in found
+        assert "Example Docs" in found
+        assert secret.encode() not in (hops[-1][2] or b"")
+
+        logs_before = b"".join(path.read_bytes() for path in server.LOGS.glob("*.jsonl"))
+        notes_before = note_bytes()
+        fetched = server.dispatch("web_fetch", json.dumps({"url": "https://example.com/big"}))
+        assert len(fetched.encode()) <= server.TOOL_RESULT_MAX
+        assert "来源：https://example.com/big" in fetched
+        assert "…" in fetched
+        assert note_bytes() == notes_before
+        assert b"".join(path.read_bytes() for path in server.LOGS.glob("*.jsonl")) == logs_before
+
+        refused = server.dispatch(
+            "write",
+            json.dumps({"path": "notes/web-page.md", "content": "Z" * 200}, ensure_ascii=False),
+        )
+        assert refused == "笔记只留结论和出处"
+        assert "web-page.md" not in note_bytes()
+        kept = server.dispatch(
+            "write",
+            json.dumps(
+                {"path": "notes/web-conclusion.md", "content": "example.com/big 只是占位页。\n"},
+                ensure_ascii=False,
+            ),
+        )
+        assert kept == "写下了"
+        saved = (server.NOTES / "web-conclusion.md").read_text(encoding="utf-8")
+        assert "Z" * 40 not in saved
+        edited = server.dispatch(
+            "edit",
+            json.dumps(
+                {"path": "notes/web-conclusion.md", "old": "占位页", "new": "Z" * 200},
+                ensure_ascii=False,
+            ),
+        )
+        assert edited == "笔记只留结论和出处"
+        assert "占位页" in (server.NOTES / "web-conclusion.md").read_text(encoding="utf-8")
+
+        assert server.dispatch("web_fetch", json.dumps({"url": "https://missing.test/"})) == "这次没打开"
+        assert server.dispatch("web_fetch", json.dumps({"url": "https://example.com/fail"})) == "这次没打开"
+        injection = server.build_injection()
+        assert len(injection.splitlines()) <= 200
+        assert len(injection.encode()) <= 25 * 1024
+        assert "Z" * 40 not in injection
+        assert server.IDENTITY["name"] == "Aris"
+        assert server.IDENTITY["birthday"] == "1997-09-22"
+    finally:
+        server.reply_open = False
+        server.turn_pages.clear()
+        server.http_exchange = previous_hop
+        server.host_ips = previous_ips
 
 
 def sse(obj) -> bytes:
