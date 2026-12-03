@@ -53,6 +53,8 @@ SESSION_MAX_BYTES = 48 * 1024
 SESSION_GAP = timedelta(minutes=30)
 DREAM_INTERVAL = timedelta(hours=24)
 DREAM_MIN_SESSIONS = 5
+# shortcut: 每 10 分钟自己看一眼该不该做梦。只是探一下，不该做就不做。
+DREAM_POLL_SECONDS = 600
 SHANGHAI = ZoneInfo("Asia/Shanghai")
 DATE_RE = re.compile(r"\d{4}-\d{2}-\d{2}")
 TOO_LONG_MESSAGE = "这句话太长，窗口收过一次还是放不下。"
@@ -63,6 +65,9 @@ SEARCH_MAX_HITS = 30
 TOOL_ROUNDS_MAX = 50
 TOOL_RESULT_MAX = 8000
 SOURCE_EXT = {".py", ".md", ".html", ".css", ".js", ".jpg", ".jpeg", ".png", ".gif", ".webp"}
+SOURCE_TEXT = {".py", ".md", ".html", ".css", ".js"}
+# shortcut: 整篇改写最多 256KB。再大就分段改。
+SOURCE_WRITE_MAX = 256 * 1024
 SOURCE_SKIP = {"data", ".git", "v1", "v2", "v3"}
 # shortcut: 公开网页 8 秒、最多 4 次跳转、正文 256KB。再大就当这次没打开。
 WEB_TIMEOUT = 8
@@ -84,6 +89,7 @@ current_state = "平静"
 reply_open = False
 turn_pages: list[str] = []
 source_opens = 0
+source_edits = 0
 
 
 def ensure_dirs() -> None:
@@ -398,7 +404,7 @@ def build_injection(now: datetime | None = None, gap: str | None = None, earlier
     return cap_text("\n".join(lines))
 
 
-def append_log(role: str, content: str) -> None:
+def append_log(role: str, content: str, trace: list | None = None) -> None:
     if role not in ("user", "assistant"):
         raise ValueError("日志只收对话")
     ensure_dirs()
@@ -409,6 +415,8 @@ def append_log(role: str, content: str) -> None:
         "role": role,
         "content": content,
     }
+    if trace:
+        record["trace"] = trace
     line = json.dumps(record, ensure_ascii=False) + "\n"
     with memory_lock:
         fd = os.open(path, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -536,7 +544,19 @@ def history_for_ui() -> list[dict]:
     records = list(iter_messages())
     if len(records) > UI_MAX_MESSAGES:
         records = records[-UI_MAX_MESSAGES:]
-    return [{"role": record["role"], "content": record["content"]} for record in records]
+    shown = []
+    for record in records:
+        item = {"role": record["role"], "content": record["content"]}
+        steps = []
+        for step in record.get("trace") or []:
+            if not isinstance(step, dict):
+                continue
+            if step.get("kind") == "tool" and isinstance(step.get("label"), str) and step["label"].strip():
+                steps.append({"kind": "tool", "label": step["label"].strip()})
+        if steps:
+            item["trace"] = steps
+        shown.append(item)
+    return shown
 
 
 def clip_result(text: str) -> str:
@@ -750,6 +770,114 @@ def tool_source_read(args: dict) -> str:
     body = "\n".join(f"{number}|{lines[number - 1]}" for number in range(start, end + 1))
     turn_pages.append(body)
     return scrub(body)
+
+
+def source_text_path(path: Path) -> bool:
+    if path.name == "config.json" or path.suffix.lower() not in SOURCE_TEXT:
+        return False
+    if path.is_symlink():
+        return False
+    try:
+        parts = path.resolve().relative_to(ROOT.resolve()).parts
+    except (OSError, ValueError):
+        return False
+    if not parts or any(part in SOURCE_SKIP or part.startswith(".") for part in parts):
+        return False
+    try:
+        if path.resolve() == CONFIG_PATH.resolve():
+            return False
+    except OSError:
+        return False
+    if path.exists() and not path.is_file():
+        return False
+    return inside(path.parent, ROOT) and not path.parent.is_symlink()
+
+
+def replace_file(path: Path, text: str) -> None:
+    mode = path.stat().st_mode & 0o777 if path.exists() else 0o644
+    if not path.parent.exists():
+        path.parent.mkdir(parents=True, exist_ok=True)
+    temp = path.with_name(path.name + ".editing")
+    fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, mode or 0o644)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(text)
+        os.replace(temp, path)
+        os.chmod(path, mode or 0o644)
+    except OSError:
+        temp.unlink(missing_ok=True)
+        raise
+
+
+def own_text(path: Path | None) -> str | None:
+    if path is None:
+        return "没有这个文件"
+    if source_text_path(path):
+        return None
+    if source_kept(path):
+        return "只能改文字"
+    return "没有这个文件"
+
+
+SAVED = "改好了。正在跑的这次不会变，下次启动才用新的。"
+
+
+def tool_source_write(args: dict) -> str:
+    global source_edits
+    if not reply_open:
+        return "这会儿不改"
+    content = args.get("content")
+    if not isinstance(content, str):
+        return "没看懂"
+    if len(content.encode("utf-8")) > SOURCE_WRITE_MAX:
+        return "太长了，这次没改"
+    dest = resolve_under(ROOT, str(args.get("path") or ""))
+    refusal = own_text(dest)
+    if refusal:
+        return refusal
+    try:
+        replace_file(dest, content)
+    except OSError:
+        return "这次没改成"
+    source_edits += 1
+    # shortcut: 改的是磁盘上的文件，这次进程仍跑旧代码。要当场生效再做热加载。
+    return SAVED
+
+
+def tool_source_edit(args: dict) -> str:
+    global source_edits
+    if not reply_open:
+        return "这会儿不改"
+    old = args.get("old")
+    new = args.get("new")
+    if not isinstance(old, str) or not old or not isinstance(new, str):
+        return "没看懂"
+    if len(old.encode("utf-8")) > WRITE_MAX_BYTES or len(new.encode("utf-8")) > WRITE_MAX_BYTES:
+        return "太长了，这次没改"
+    dest = resolve_under(ROOT, str(args.get("path") or ""))
+    refusal = own_text(dest)
+    if refusal:
+        return refusal
+    if not dest.is_file():
+        return "没有这个文件"
+    try:
+        text = dest.read_text(encoding="utf-8")
+    except OSError:
+        return "没有这个文件"
+    count = text.count(old)
+    if count == 0:
+        return "没有找到这段文字"
+    if count > 1:
+        return "这段文字出现了不止一次"
+    updated = text.replace(old, new, 1)
+    if len(updated.encode("utf-8")) > SOURCE_WRITE_MAX:
+        return "太长了，这次没改"
+    try:
+        replace_file(dest, updated)
+    except OSError:
+        return "这次没改成"
+    source_edits += 1
+    return SAVED
 
 
 class NetBlocked(Exception):
@@ -1206,6 +1334,37 @@ TOOLS = [
             },
         },
     },
+    {
+        "type": "function",
+        "function": {
+            "name": "source_write",
+            "description": "整篇写下自己的文字文件。path 相对程序目录，限 .py .md .html .css .js，可以新建。出不了程序目录。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "content": {"type": "string"},
+                },
+                "required": ["path", "content"],
+            },
+        },
+    },
+    {
+        "type": "function",
+        "function": {
+            "name": "source_edit",
+            "description": "改自己文字文件里的一段。path 相对程序目录，限已有的 .py .md .html .css .js。old 必须只出现一次。",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "path": {"type": "string"},
+                    "old": {"type": "string"},
+                    "new": {"type": "string"},
+                },
+                "required": ["path", "old", "new"],
+            },
+        },
+    },
 ]
 
 TOOL_FN = {
@@ -1219,6 +1378,8 @@ TOOL_FN = {
     "body": tool_body,
     "source_list": tool_source_list,
     "source_read": tool_source_read,
+    "source_write": tool_source_write,
+    "source_edit": tool_source_edit,
 }
 
 
@@ -1368,25 +1529,104 @@ def shrink_messages(messages: list[dict]) -> list[dict] | None:
     return shrunk if changed else None
 
 
+def tool_label(name: str, arguments: str) -> str:
+    try:
+        args = json.loads(arguments or "{}")
+    except json.JSONDecodeError:
+        args = {}
+    if not isinstance(args, dict):
+        args = {}
+
+    def short(value, limit: int = 48) -> str:
+        text = " ".join(str(value or "").split())
+        if len(text) > limit:
+            return text[: limit - 1] + "…"
+        return text
+
+    if name == "source_write":
+        return f"写源码 {short(args.get('path'), 60)}".strip()
+    if name == "source_edit":
+        return f"改源码 {short(args.get('path'), 60)}".strip()
+    if name == "source_read":
+        span = ""
+        if args.get("start_line") or args.get("end_line"):
+            span = f" 第{args.get('start_line') or 1}–{args.get('end_line') or '末'}行"
+        return f"读源码 {short(args.get('path'), 60)}{span}".strip()
+    if name == "source_list":
+        return "列出源码"
+    if name == "web_search":
+        return f"搜索 {short(args.get('query'))}".strip()
+    if name == "web_fetch":
+        return f"打开 {short(args.get('url'), 72)}".strip()
+    if name == "read":
+        return f"读笔记 {short(args.get('path'), 60)}".strip()
+    if name == "search":
+        return f"在笔记里找 {short(args.get('query'))}".strip()
+    if name == "list":
+        return "列出笔记"
+    if name == "write":
+        return f"写笔记 {short(args.get('path'), 60)}".strip()
+    if name == "edit":
+        return f"改笔记 {short(args.get('path'), 60)}".strip()
+    if name == "body":
+        return "看身体"
+    return name or "调用工具"
+
+
+# 没有 tool_calls 的预告还没做完。只认这几句，不写进提示词。长回答不走这里。
+_UNFINISHED = ("我去读", "我去查", "我来试", "我先读", "我先查", "我现在去读", "我搜一下")
+# 这句话只留在这一次请求里，不进日志。
+HOLD = "没有调用工具，这一步还没发生。要读或要查，直接调用工具。"
+HOLD_MAX = 2
+
+
+def unfinished(text: str) -> bool:
+    compact = "".join(text.split())
+    if not compact or len(compact) > 160:
+        return False
+    return any(stem in compact for stem in _UNFINISHED)
+
+
 def deliver(messages: list[dict], emit) -> None:
     global reply_open
     reply_open = True
     turn_pages.clear()
-    visible: list[str] = []
+    trace: list[dict] = []
+    pending: list[str] = []
+    answer: list[str] = []
     logged = False
 
     def on_delta(text: str) -> None:
+        pending.append(text)
         set_state("说话", emit)
-        visible.append(text)
         emit("delta", {"text": text})
+
+    def spoken() -> str:
+        return "".join(answer).strip()
 
     try:
         rounds = load_config()["tool_rounds"]
+        held = 0
         for round_index in range(rounds + 1):
             allow = round_index < rounds
+            pending = []
             content, calls = stream_completion(messages, allow, on_delta)
+            chunk = "".join(pending).strip()
             if not calls or not allow:
+                if not calls and allow and unfinished(chunk) and held < HOLD_MAX:
+                    held += 1
+                    emit("drop", {})
+                    messages.append({"role": "assistant", "content": chunk or ""})
+                    messages.append({"role": "user", "content": HOLD})
+                    continue
+                if not calls and unfinished(chunk):
+                    emit("drop", {})
+                    answer = []
+                    break
+                answer = pending
                 break
+            if chunk:
+                emit("drop", {})
             tool_calls = []
             for index, call in enumerate(calls):
                 call_id = call["id"] or f"call_{round_index}_{index}"
@@ -1410,6 +1650,9 @@ def deliver(messages: list[dict], emit) -> None:
             )
             set_state("思考", emit)
             for call in calls:
+                label = tool_label(call["name"], call["arguments"])
+                trace.append({"kind": "tool", "label": label})
+                emit("tool", {"label": label})
                 messages.append(
                     {
                         "role": "tool",
@@ -1417,9 +1660,10 @@ def deliver(messages: list[dict], emit) -> None:
                         "content": dispatch(call["name"], call["arguments"]),
                     }
                 )
-        final = "".join(visible).strip()
+        final = spoken()
+        done = [step for step in trace if step.get("kind") == "tool"]
         if final:
-            append_log("assistant", final)
+            append_log("assistant", final, done or None)
             logged = True
         else:
             emit("error", {"message": "这次没说出话"})
@@ -1428,9 +1672,12 @@ def deliver(messages: list[dict], emit) -> None:
     except ContextTooLong:
         raise
     except Exception:
-        final = "".join(visible).strip()
+        if not answer:
+            answer = pending
+        final = spoken()
         if final and not logged:
-            append_log("assistant", final)
+            done = [step for step in trace if step.get("kind") == "tool"]
+            append_log("assistant", final, done or None)
         set_state("平静", emit)
         raise
     finally:
@@ -1599,6 +1846,16 @@ def _dream_thread() -> None:
         run_dream()
     finally:
         dream_lock.release()
+
+
+def _dream_poll() -> None:
+    while True:
+        # dream_cancel 是「该让路」的信号，回话时会被叫醒。
+        dream_cancel.wait(DREAM_POLL_SECONDS)
+        try:
+            maybe_start_dream()
+        except Exception:
+            pass
 
 
 def maybe_start_dream() -> None:
@@ -1798,6 +2055,7 @@ def main() -> None:
         sys.exit(1)
     print(f"Aris 在 http://127.0.0.1:{port}", flush=True)
     maybe_start_dream()
+    threading.Thread(target=_dream_poll, daemon=True).start()
     try:
         httpd.serve_forever()
     except KeyboardInterrupt:

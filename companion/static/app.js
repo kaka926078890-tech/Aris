@@ -38,6 +38,24 @@ function visibleMessages() {
   return messages.slice(Math.max(0, messages.length - shown));
 }
 
+function traceNode(trace, open) {
+  const tools = (trace || []).filter((step) => step.kind === "tool" && step.label);
+  if (!tools.length) return null;
+  const box = document.createElement("details");
+  box.className = "trace";
+  if (open) box.open = true;
+  const summary = document.createElement("summary");
+  summary.textContent = tools.map((step) => step.label).join("，");
+  const list = document.createElement("ol");
+  for (const step of tools) {
+    const li = document.createElement("li");
+    li.textContent = step.label;
+    list.appendChild(li);
+  }
+  box.append(summary, list);
+  return box;
+}
+
 function messageNode(msg) {
   const row = document.createElement("article");
   row.className = "msg " + msg.role;
@@ -47,7 +65,10 @@ function messageNode(msg) {
   const bubble = document.createElement("div");
   bubble.className = "bubble";
   renderMarkdown(bubble, msg.content || "");
-  row.append(who, bubble);
+  row.append(who);
+  const trace = traceNode(msg.trace, false);
+  if (trace) row.append(trace);
+  row.append(bubble);
   return { row, bubble };
 }
 
@@ -179,6 +200,30 @@ function setBusy(busy) {
   input.disabled = busy;
 }
 
+function ensureLive() {
+  if (live) return live;
+  const msg = { role: "assistant", content: "", trace: [] };
+  messages.push(msg);
+  const built = messageNode(msg);
+  logEl.appendChild(built.row);
+  live = { msg, row: built.row, bubble: built.bubble, finished: false };
+  return live;
+}
+
+function paintTrace(open) {
+  if (!live) return;
+  const old = live.row.querySelector(".trace");
+  if (old) old.remove();
+  const node = traceNode(live.msg.trace, open);
+  if (node) live.row.insertBefore(node, live.bubble);
+}
+
+function finishLive() {
+  if (!live || live.finished) return;
+  live.finished = true;
+  paintTrace(false);
+}
+
 form.addEventListener("submit", async (ev) => {
   ev.preventDefault();
   const text = input.value.trim();
@@ -210,20 +255,27 @@ form.addEventListener("submit", async (ev) => {
     }
     await readSSE(res, (event, data) => {
       if (event === "state" && data.state) setFace(data.state);
-      if (event === "delta" && data.text) {
-        if (!live) {
-          const msg = { role: "assistant", content: "" };
-          messages.push(msg);
-          const built = messageNode(msg);
-          logEl.appendChild(built.row);
-          live = { msg, bubble: built.bubble };
-        }
-        live.msg.content += data.text;
-        if (live.bubble) renderMarkdown(live.bubble, live.msg.content);
+      if (event === "drop" || event === "aside") {
+        const turn = ensureLive();
+        turn.msg.content = "";
+        renderMarkdown(turn.bubble, "");
+      }
+      if (event === "tool") {
+        const turn = ensureLive();
+        turn.msg.trace.push({ kind: "tool", label: data.label || "调用工具" });
+        paintTrace(true);
         logEl.scrollTop = logEl.scrollHeight;
       }
+      if (event === "delta" && data.text) {
+        const turn = ensureLive();
+        turn.msg.content += data.text;
+        renderMarkdown(turn.bubble, turn.msg.content);
+        logEl.scrollTop = logEl.scrollHeight;
+      }
+      if (event === "done") finishLive();
       if (event === "error") showError(data.message || "没能说完");
     });
+    finishLive();
   } catch {
     if (!live) {
       messages.pop();

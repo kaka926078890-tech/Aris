@@ -32,7 +32,18 @@ def main() -> None:
     assert server.source_opens == 0
     assert server.dispatch("source_list", "{}") == "这会儿不看"
     assert server.dispatch("source_read", json.dumps({"path": "server.py"})) == "这会儿不看"
+    code = (server.ROOT / "server.py").read_bytes()
+    assert server.dispatch(
+        "source_edit",
+        json.dumps({"path": "server.py", "old": "def ", "new": "nope"}),
+    ) == "这会儿不改"
+    assert server.dispatch(
+        "source_write",
+        json.dumps({"path": "server.py", "content": "nope"}),
+    ) == "这会儿不改"
+    assert (server.ROOT / "server.py").read_bytes() == code
     assert server.source_opens == 0
+    assert server.source_edits == 0
     assert server.IDENTITY["name"] == "Aris"
     assert server.IDENTITY["birthday"] == "1997-09-22"
     assert server.IDENTITY["sign"] == "处女座"
@@ -50,8 +61,10 @@ def main() -> None:
         "list",
         "read",
         "search",
+        "source_edit",
         "source_list",
         "source_read",
+        "source_write",
         "web_fetch",
         "web_search",
         "write",
@@ -292,7 +305,16 @@ def exercise_dream() -> None:
         assert server.IDENTITY["name"] == "Aris"
         assert server.IDENTITY["birthday"] == "1997-09-22"
         assert server.source_opens == opened
+        assert server.source_edits == 0
         assert server.dispatch("source_read", json.dumps({"path": "server.py"})) == "这会儿不看"
+        assert server.dispatch(
+            "source_edit",
+            json.dumps({"path": "server.py", "old": "def ", "new": "nope"}),
+        ) == "这会儿不改"
+        assert server.dispatch(
+            "source_write",
+            json.dumps({"path": "server.py", "content": "nope"}),
+        ) == "这会儿不改"
         assert not server.dream_due()
         log_bytes = sum(path.stat().st_size for path in server.LOGS.glob("*.jsonl"))
         written = list((server.NOTES / "sessions").glob("*.md"))
@@ -479,6 +501,9 @@ class FakeDeepSeek(BaseHTTPRequestHandler):
     mode = "talk"
     bodies: list[bytes] = []
     long_sent = False
+    split_at = 0
+    once_at = 0
+    intend_at = 0
 
     def log_message(self, fmt: str, *args) -> None:
         return
@@ -502,7 +527,30 @@ class FakeDeepSeek(BaseHTTPRequestHandler):
                 self.end_headers()
                 self.wfile.write(detail)
                 return
-        if self.__class__.mode == "tools":
+        if self.__class__.mode == "promise":
+            payload = say("我去读")
+        elif self.__class__.mode == "split":
+            if len(self.__class__.bodies) == self.__class__.split_at:
+                payload = content_and_tool()
+            else:
+                payload = say("结论在这里。")
+        elif self.__class__.mode == "intend":
+            step = len(self.__class__.bodies) - self.__class__.intend_at
+            if step == 1:
+                payload = say("我去读")
+            elif step == 2:
+                payload = sse(tool_chunk("source_list", {})) + b"data: [DONE]\n\n"
+            else:
+                payload = say("找到了。")
+        elif self.__class__.mode == "once-more":
+            step = len(self.__class__.bodies) - self.__class__.once_at
+            if step == 1:
+                payload = sse(tool_chunk("source_list", {})) + b"data: [DONE]\n\n"
+            elif step == 2:
+                payload = say("我搜一下")
+            else:
+                payload = say("找到了。")
+        elif self.__class__.mode == "tools":
             payload = sse(tool_chunk("list", {})) + b"data: [DONE]\n\n"
         elif len(self.__class__.bodies) == 1:
             payload = write_then_wait()
@@ -566,6 +614,12 @@ def write_then_wait() -> bytes:
         ]
     }
     return sse(first) + sse(second) + b"data: [DONE]\n\n"
+
+
+def content_and_tool() -> bytes:
+    part = {"choices": [{"delta": {"content": "我先看看"}}]}
+    call = tool_chunk("source_read", {"path": "server.py", "start_line": 1, "end_line": 3})
+    return sse(part) + sse(call) + b"data: [DONE]\n\n"
 
 
 def say(*parts: str) -> bytes:
@@ -640,11 +694,56 @@ def exercise_source() -> None:
         assert edited == "笔记只留结论和出处"
         assert "hack" not in server.dispatch("write", json.dumps({"path": "server.py", "content": "hack"}))
         assert code.read_bytes() == before
+        scratch = server.ROOT / "zz-check-edit.js"
+        scratch.write_text("alpha\nsame\nsame\n", encoding="utf-8")
+        for path in ("data/config.json", "config.json", "../server.py", "/etc/passwd", "zz-check-leak.py", ".git/HEAD", "zz-missing.js"):
+            assert server.dispatch(
+                "source_edit",
+                json.dumps({"path": path, "old": "a", "new": "b"}),
+            ) == "没有这个文件"
+        readme = (server.ROOT / "README.md").read_bytes()
+        assert server.dispatch(
+            "source_edit",
+            json.dumps({"path": image, "old": "a", "new": "b"}),
+        ) == "只能改文字"
+        for path in ("data/config.json", "config.json", "../server.py", "/etc/passwd", "zz-check-leak.py", ".git/HEAD"):
+            assert server.dispatch(
+                "source_write",
+                json.dumps({"path": path, "content": "nope"}),
+            ) == "没有这个文件"
+        assert server.dispatch(
+            "source_write",
+            json.dumps({"path": image, "content": "nope"}),
+        ) == "只能改文字"
+        written = server.dispatch(
+            "source_write",
+            json.dumps({"path": "zz-check-new.md", "content": "一段说明\n"}, ensure_ascii=False),
+        )
+        assert written.startswith("改好了")
+        assert (server.ROOT / "zz-check-new.md").read_text(encoding="utf-8") == "一段说明\n"
+        assert (server.ROOT / "README.md").read_bytes() == readme
+        assert server.dispatch(
+            "source_edit",
+            json.dumps({"path": "zz-check-edit.js", "old": "same", "new": "other"}),
+        ) == "这段文字出现了不止一次"
+        assert scratch.read_text(encoding="utf-8") == "alpha\nsame\nsame\n"
+        edited_code = server.dispatch(
+            "source_edit",
+            json.dumps({"path": "zz-check-edit.js", "old": "alpha", "new": "beta"}),
+        )
+        assert edited_code.startswith("改好了")
+        assert scratch.read_text(encoding="utf-8") == "beta\nsame\nsame\n"
+        assert server.source_edits == 2
+        assert code.read_bytes() == before
     finally:
         server.reply_open = False
         server.turn_pages.clear()
         if link.is_symlink() or link.exists():
             link.unlink()
+        for name in ("zz-check-edit.js", "zz-check-edit.js.editing", "zz-check-new.md", "zz-check-new.md.editing"):
+            leftover = server.ROOT / name
+            if leftover.is_symlink() or leftover.exists():
+                leftover.unlink()
 
 
 def exercise_chat(secret: str) -> None:
@@ -663,6 +762,8 @@ def exercise_chat(secret: str) -> None:
 
         server.run_turn("你好呀", emit)
         assert [item[1]["text"] for item in events if item[0] == "delta"] == ["我", "在。"]
+        assert not any(item[0] == "aside" for item in events)
+        assert any(item[0] == "tool" and "写笔记" in item[1]["label"] for item in events)
         noted = (server.NOTES / "from-tool.md").read_text(encoding="utf-8")
         assert noted.startswith("日期：")
         assert "记下一笔" in noted
@@ -719,6 +820,83 @@ def exercise_chat(secret: str) -> None:
         assert len(FakeDeepSeek.bodies) - before == 2
         assert ("error", {"message": server.TOO_LONG_MESSAGE}) in events
         assert secret not in server.TOO_LONG_MESSAGE
+
+        label = server.tool_label(
+            "write",
+            json.dumps({"path": "notes/a.md", "content": "Z" * 300}, ensure_ascii=False),
+        )
+        assert label == "写笔记 notes/a.md"
+        assert "Z" not in label
+
+        FakeDeepSeek.mode = "split"
+        FakeDeepSeek.split_at = len(FakeDeepSeek.bodies) + 1
+        events.clear()
+        server.run_turn("看看源码", emit)
+        assert any(item[0] == "drop" for item in events)
+        assert any(item[0] == "tool" and item[1]["label"] == "读源码 server.py 第1–3行" for item in events)
+        last = list(server.iter_messages())[-1]
+        assert last["content"] == "结论在这里。"
+        assert last["trace"] == [{"kind": "tool", "label": "读源码 server.py 第1–3行"}]
+        shown = server.history_for_ui()[-1]
+        assert shown["content"] == "结论在这里。"
+        assert shown["trace"][0]["label"] == "读源码 server.py 第1–3行"
+        assert "我先看看" not in shown["content"]
+        follow = json.loads(FakeDeepSeek.bodies[FakeDeepSeek.split_at])
+        tool_text = "".join(msg.get("content") or "" for msg in follow["messages"] if msg.get("role") == "tool")
+        assert "1|#!/" in tool_text or "#!/usr/bin/env python3" in tool_text
+        log_blob = "".join(path.read_text(encoding="utf-8") for path in server.LOGS.glob("*.jsonl"))
+        assert server.HOLD not in log_blob
+        assert "我先看看" not in log_blob
+
+        FakeDeepSeek.mode = "once-more"
+        FakeDeepSeek.once_at = len(FakeDeepSeek.bodies)
+        events.clear()
+        server.run_turn("接着找", emit)
+        last = list(server.iter_messages())[-1]
+        assert last["content"] == "找到了。"
+        assert "我搜一下" not in last["content"]
+        assert last["trace"] == [{"kind": "tool", "label": "列出源码"}]
+        sent = json.loads(FakeDeepSeek.bodies[-1])
+        assert any(msg.get("content") == server.HOLD for msg in sent["messages"])
+        assert sent.get("tool_choice") != "required"
+        log_text = "".join(path.read_text(encoding="utf-8") for path in server.LOGS.glob("*.jsonl"))
+        assert server.HOLD not in log_text
+        assert "我搜一下" not in log_text
+
+        FakeDeepSeek.mode = "intend"
+        FakeDeepSeek.intend_at = len(FakeDeepSeek.bodies)
+        events.clear()
+        server.run_turn("去看循环", emit)
+        last = list(server.iter_messages())[-1]
+        assert last["content"] == "找到了。"
+        assert "我去读" not in last["content"]
+        assert any(step.get("label") == "列出源码" for step in last["trace"])
+        logged = json.dumps(last, ensure_ascii=False)
+        assert server.HOLD not in logged
+        asked = json.loads(FakeDeepSeek.bodies[FakeDeepSeek.intend_at + 1])
+        assert asked.get("tool_choice") != "required"
+        assert any(msg.get("content") == server.HOLD for msg in asked["messages"])
+
+        FakeDeepSeek.mode = "promise"
+        before = len(FakeDeepSeek.bodies)
+        events.clear()
+        server.run_turn("只说要读", emit)
+        assert len(FakeDeepSeek.bodies) - before == server.HOLD_MAX + 1
+        assert not any(item[0] == "tool" for item in events)
+        assert any(item[0] == "drop" for item in events)
+        assert ("error", {"message": "这次没说出话"}) in events
+        assert all(item.get("content") != "我去读" for item in server.iter_messages() if item.get("role") == "assistant")
+        log_text = "".join(path.read_text(encoding="utf-8") for path in server.LOGS.glob("*.jsonl"))
+        assert "我去读" not in log_text
+        assert server.HOLD not in log_text
+
+        FakeDeepSeek.mode = "talk"
+        before = len(FakeDeepSeek.bodies)
+        events.clear()
+        server.run_turn("只是打招呼", emit)
+        assert len(FakeDeepSeek.bodies) - before == 1
+        assert not any(item[0] in ("aside", "drop", "tool") for item in events)
+        assert list(server.iter_messages())[-1]["content"] == "我在。"
     finally:
         httpd.shutdown()
         httpd.server_close()
