@@ -1,0 +1,93 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light">
+<title>Aris</title>
+<link rel="stylesheet" href="app.css">
+</head>
+<body>
+<div class="app">
+  <main class="main">
+    <section id="chat" class="view">
+      <div class="sheet">
+        <header class="topbar">
+          <img id="avatar" class="avatar" alt="" src="assets/calm.jpg" width="44" height="44">
+          <div class="name-row">
+            <h1>Aris</h1>
+            <p id="status" class="status">平静</p>
+          </div>
+          <button type="button" id="open-settings" class="icon" aria-label="设置">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <path fill="currentColor" fill-rule="evenodd" d="M19.14 12.94c.04-.31.06-.63.06-.94s-.02-.63-.06-.94l2.03-1.58a.5.5 0 0 0 .12-.64l-1.92-3.32a.5.5 0 0 0-.6-.22l-2.39.96a7.2 7.2 0 0 0-1.69-.98l-.36-2.54a.5.5 0 0 0-.48-.41h-3.84a.5.5 0 0 0-.48.41l-.36 2.54c-.6.25-1.17.58-1.69.98l-2.39-.96a.5.5 0 0 0-.6.22L2.74 8.84a.5.5 0 0 0 .12.64l2.03 1.58c-.04.31-.06.63-.06.94s.02.63.06.94l-2.03 1.58a.5.5 0 0 0-.12.64l1.92 3.32c.12.22.39.31.6.22l2.39-.96c.52.4 1.09.73 1.69.98l.36 2.54c.04.24.24.41.48.41h3.84c.24 0 .44-.17.48-.41l.36-2.54c.6-.25 1.17-.59 1.69-.98l2.39.96c.22.09.47 0 .6-.22l1.92-3.32a.5.5 0 0 0-.12-.64l-2.03-1.58zM12 15.5A3.5 3.5 0 1 1 12 8.5a3.5 3.5 0 0 1 0 7z"/>
+            </svg>
+          </button>
+        </header>
+        <div id="log" class="log" aria-live="polite"></div>
+        <p id="error" class="error" role="status"></p>
+        <form id="composer" class="composer">
+          <input id="input" type="text" placeholder="跟 Aris 说" aria-label="跟 Aris 说" autocomplete="off" maxlength="8000">
+          <button type="submit" class="send" aria-label="发送">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <path fill="currentColor" d="M3.2 11.1 19.6 3.6c.8-.4 1.6.5 1.2 1.3L14.2 20.7c-.4.8-1.5.8-1.9 0l-2.8-5.5-5.5-2.8c-.8-.4-.8-1.5.2-1.3Z"/>
+            </svg>
+          </button>
+        </form>
+      </div>
+    </section>
+
+    <section id="settings" class="view" hidden>
+      <div class="sheet sheet-set">
+        <header class="set-top">
+          <button type="button" id="back" class="icon" aria-label="返回">
+            <svg viewBox="0 0 24 24" width="22" height="22" aria-hidden="true">
+              <path d="M15 5 8 12l7 7" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"/>
+            </svg>
+          </button>
+          <h2>设置</h2>
+          <img class="avatar portrait" alt="" src="assets/portrait.jpg" width="46" height="46">
+        </header>
+        <div class="set-body">
+          <section class="block">
+            <h2>身份</h2>
+            <dl class="id-card">
+              <div><dt>姓名</dt><dd id="id-name">Aris</dd></div>
+              <div><dt>生日</dt><dd id="id-birthday">1997-09-22</dd></div>
+              <div><dt>星座</dt><dd id="id-sign">处女座</dd></div>
+              <div><dt>MBTI</dt><dd id="id-mbti">INFP</dd></div>
+            </dl>
+            <p class="hint">写死的，不能改。</p>
+          </section>
+          <section class="block">
+            <h2>API Key</h2>
+            <label class="field">DeepSeek API Key
+              <input id="api-key" type="password" autocomplete="off" placeholder="只留在这台电脑上">
+            </label>
+            <label class="field">接口地址
+              <input id="base-url" type="url" autocomplete="off" placeholder="https://api.deepseek.com">
+            </label>
+            <label class="field">工具轮数
+              <input id="tool-rounds" type="number" min="1" max="50" step="1" inputmode="numeric">
+            </label>
+            <p class="hint">一轮里最多连续用这么多次工具。默认 50，最多 50。</p>
+            <p class="hint" id="key-hint">模型 deepseek-chat。Key 不进仓库，也不进导出。</p>
+            <button type="button" id="save" class="linkish">保存</button>
+            <p class="hint" id="save-note"></p>
+          </section>
+          <section class="block">
+            <div class="export-row">
+              <h2>导出记忆</h2>
+              <a class="pill" id="export" href="/api/export">导出</a>
+            </div>
+            <p class="hint">把对话记录和笔记打包带走</p>
+          </section>
+        </div>
+      </div>
+    </section>
+  </main>
+</div>
+<script src="markdown.js"></script>
+<script src="app.js"></script>
+</body>
+</html>
